@@ -58,6 +58,7 @@ jobs:
           venv/bin/pyinstaller --name FalconSDR --windowed --onedir --noconfirm \
             --icon packaging/icons/falconsdr.png --osx-bundle-identifier app.falconsdr \
             --add-data falconsdr/locale/pl.po:falconsdr/locale \
+            --add-data falconsdr/locale/uk.po:falconsdr/locale \
             --add-data falconsdr/presets/band_presets.json:falconsdr/presets \
             --add-data falconsdr/web/static:falconsdr/web/static \
             --add-data tetra-rs/target/release/falconsdr-tetra:tetra-rs/target/release \

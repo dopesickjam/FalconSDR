@@ -87,6 +87,7 @@ try {
         --icon "$ScriptDir\..\icons\falconsdr.ico" `
         --version-file "$Build\version_info.txt" `
         --add-data "$RepoRoot\falconsdr\locale\pl.po;falconsdr\locale" `
+        --add-data "$RepoRoot\falconsdr\locale\uk.po;falconsdr\locale" `
         --add-data "$RepoRoot\falconsdr\presets\band_presets.json;falconsdr\presets" `
         --add-data "$RepoRoot\falconsdr\web\static;falconsdr\web\static" `
         --add-data "$RepoRoot\tetra-rs\target\release\falconsdr-tetra.exe;tetra-rs\target\release" `

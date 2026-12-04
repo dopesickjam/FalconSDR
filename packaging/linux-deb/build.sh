@@ -97,6 +97,7 @@ build_tetra "$REPO_ROOT"
     --onedir \
     --noconfirm \
     --add-data "$REPO_ROOT/falconsdr/locale/pl.po:falconsdr/locale" \
+    --add-data "$REPO_ROOT/falconsdr/locale/uk.po:falconsdr/locale" \
     --add-data "$REPO_ROOT/falconsdr/presets/band_presets.json:falconsdr/presets" \
     --add-data "$REPO_ROOT/falconsdr/web/static:falconsdr/web/static" \
     --collect-data tzdata \

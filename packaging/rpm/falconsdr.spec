@@ -69,6 +69,7 @@ build_tetra "$PWD"
   --onedir \
   --noconfirm \
   --add-data "%{_builddir}/FalconSDR-%{version}/falconsdr/locale/pl.po:falconsdr/locale" \
+  --add-data "%{_builddir}/FalconSDR-%{version}/falconsdr/locale/uk.po:falconsdr/locale" \
   --add-data "%{_builddir}/FalconSDR-%{version}/falconsdr/presets/band_presets.json:falconsdr/presets" \
   --add-data "%{_builddir}/FalconSDR-%{version}/falconsdr/web/static:falconsdr/web/static" \
   --collect-data tzdata \
