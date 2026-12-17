@@ -4,13 +4,18 @@ device for testing without hardware.
 from __future__ import annotations
 
 import ctypes
+import ctypes.util
 import os
 import socket
 import struct
+import subprocess
+import sys
 import threading
 import time
+import types
 from abc import ABC, abstractmethod
 from collections import deque
+from pathlib import Path
 
 import numpy as np
 
@@ -25,11 +30,224 @@ try:
 except ImportError:
     HAVE_SOAPY = False
 
-# Native librtlsdr via pyrtlsdr (+ pyrtlsdrlib's bundled library) - the
-# pip-only path for Windows/macOS, where SoapySDR has no pip wheel (gotcha 16).
+
+def _librtlsdr_tier(path: Path) -> int:
+    """2 = RTL-SDR Blog V4 Lite (V4L) + V4, 1 = Blog V4 only, 0 = legacy pre-V4 (e.g. distro 0.6.0)."""
+    try:
+        with path.open("rb") as f:
+            data = f.read(8 * 1024 * 1024)
+    except OSError:
+        return 0
+    if b"Blog V4L" in data:
+        return 2
+    if b"Blog V4" in data:
+        return 1
+    return 0
+
+
+_LINUX_LOCAL_LIB_DIRS = ("/usr/local/lib", "/usr/local/lib64", "/usr/local/lib/x86_64-linux-gnu", "/usr/local/lib/aarch64-linux-gnu")
+_LINUX_SYS_LIB_DIRS = ("/usr/lib/x86_64-linux-gnu", "/usr/lib/aarch64-linux-gnu", "/usr/lib64", "/usr/lib")
+
+
+def _rtlsdr_lib_names() -> tuple[str, ...]:
+    if sys.platform == "win32":
+        return ("rtlsdr.dll", "librtlsdr.dll")
+    if sys.platform == "darwin":
+        return ("librtlsdr.dylib",)
+    # Upstream osmocom/rtl-sdr 2.0.x (incl. 2.0.3 with V4L) bumped SONAME from .so.0 to .so.2.
+    return ("librtlsdr.so.2", "librtlsdr.so.0", "librtlsdr.so")
+
+
+def _resolve_linux_soname(name: str) -> Path | None:
+    p = Path(name)
+    if p.is_file():
+        return p
+    for d in (*_LINUX_LOCAL_LIB_DIRS, *_LINUX_SYS_LIB_DIRS):
+        cand = Path(d) / name
+        if cand.is_file():
+            return cand
+    try:
+        out = subprocess.check_output(["ldconfig", "-p"], text=True, stderr=subprocess.DEVNULL, timeout=3)
+        for line in out.splitlines():
+            if line.strip().startswith(name + " ") and " => " in line:
+                cand = Path(line.rsplit(" => ", 1)[-1].strip())
+                if cand.is_file():
+                    return cand
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def _discover_librtlsdr_candidates(pyrtlsdrlib_mod=None) -> list[tuple[int, Path]]:
+    """Collect (priority, path) candidates for librtlsdr, deduplicated by realpath.
+
+    Priority 0: bundled/app folder, LD_LIBRARY_PATH, /usr/local/lib (user builds from source - issue #20).
+    Priority 1: system paths (find_library, /usr/lib, Homebrew).
+    Priority 2: pyrtlsdrlib's bundled wheels (fallback; ships v0.9.0 from 2024 without V4L).
+    """
+    names = _rtlsdr_lib_names()
+    raw: list[tuple[int, Path]] = []
+
+    app_dirs: list[Path] = []
+    if getattr(sys, "frozen", False) and getattr(sys, "_MEIPASS", None):
+        app_dirs.append(Path(sys._MEIPASS))
+    app_dirs += [Path(sys.executable).parent, Path(__file__).resolve().parent.parent]
+    for folder in app_dirs:
+        for n in names:
+            p = folder / n
+            if p.is_file():
+                raw.append((0, p))
+
+    if sys.platform != "win32":
+        local_dirs = [Path(d) for d in os.environ.get("LD_LIBRARY_PATH", "").split(":") if d.strip()]
+        local_dirs += [Path(d) for d in _LINUX_LOCAL_LIB_DIRS]
+        for folder in local_dirs:
+            for n in names:
+                p = folder / n
+                if p.is_file():
+                    raw.append((0, p))
+
+        if sys.platform == "darwin":
+            for p in (Path("/opt/homebrew/lib/librtlsdr.dylib"), Path("/usr/local/lib/librtlsdr.dylib")):
+                if p.is_file():
+                    raw.append((1, p))
+        else:
+            for d in _LINUX_SYS_LIB_DIRS:
+                for n in names:
+                    p = Path(d) / n
+                    if p.is_file():
+                        raw.append((1, p))
+
+    found = ctypes.util.find_library("rtlsdr")
+    if found:
+        resolved = _resolve_linux_soname(found) if sys.platform.startswith("linux") else Path(found)
+        if resolved is not None and resolved.is_file():
+            raw.append((1, resolved))
+
+    if pyrtlsdrlib_mod is not None:
+        try:
+            for p in pyrtlsdrlib_mod.get_library_files():
+                pp = Path(p)
+                if pp.is_file():
+                    raw.append((2, pp))
+        except Exception:  # noqa: BLE001
+            pass
+
+    best: dict[str, tuple[int, Path]] = {}
+    for prio, path in raw:
+        try:
+            real = os.path.realpath(str(path))
+        except OSError:
+            real = str(path)
+        prev = best.get(real)
+        if prev is None or prio < prev[0]:
+            best[real] = (prio, path)
+    return list(best.values())
+
+
+def _load_rtlsdr_cdll(path_str: str, loader=ctypes.CDLL):
+    add_dir = getattr(os, "add_dll_directory", None)
+    if sys.platform == "win32" and loader is ctypes.CDLL and add_dir is not None:
+        p = Path(path_str)
+        if p.is_absolute() and p.parent.is_dir():
+            with add_dir(str(p.parent)):
+                return loader(path_str)
+    return loader(path_str)
+
+
+def _select_librtlsdr(candidates: list[tuple[int, Path]], *, env_override: str = "", loader=ctypes.CDLL) -> tuple[ctypes.CDLL | None, str]:
+    """Load the most capable librtlsdr (V4L > V4 > legacy), preferring user/system builds over pyrtlsdrlib (issue #20).
+
+    Comparing capability tiers prevents regressing to an ancient distro package (e.g. Debian 12 / Ubuntu 22.04
+    librtlsdr0 0.6.0, which lacks even Blog V4) while letting a user's /usr/local/lib 2.0.3 or modern distro
+    package win over pyrtlsdrlib's March-2024 build.
+    """
+    if env_override:
+        # Explicit user override: never silently fall back to another library on error (gotcha 8/16).
+        return _load_rtlsdr_cdll(env_override, loader), env_override
+    ranked = sorted(candidates, key=lambda item: (-_librtlsdr_tier(item[1]), item[0]))
+    for _prio, path in ranked:
+        try:
+            return _load_rtlsdr_cdll(str(path), loader), str(path)
+        except OSError:
+            continue
+    return None, ""
+
+
+# Fork-only librtlsdr symbols that pyrtlsdr 0.4.x binds unconditionally and calls in RtlSdr.open(),
+# but that upstream osmocom/rtl-sdr (including 2.0.1 and 2.0.3 with V4L support) does not export.
+# Bandwidth symbols are intentionally omitted: every pyrtlsdr version catches AttributeError there so
+# set_bandwidth() can fall back to the real rtlsdr_set_tuner_bandwidth.
+_OPTIONAL_RTLSDR_SYMS = frozenset({
+    "rtlsdr_set_dithering", "rtlsdr_set_gpio_output", "rtlsdr_set_gpio_input",
+    "rtlsdr_set_gpio_bit", "rtlsdr_get_gpio_bit", "rtlsdr_set_gpio_byte",
+    "rtlsdr_get_gpio_byte", "rtlsdr_set_gpio_status",
+})
+
+
+class _CompatStub:
+    restype = None
+    argtypes = None
+
+    def __call__(self, *_args) -> int:
+        return 0
+
+
+class _CompatRtlSdrDll:
+    """Wraps a standard osmocom/rtl-sdr CDLL so pyrtlsdr works even when fork-only symbols are absent."""
+
+    def __init__(self, dll: ctypes.CDLL):
+        self._dll = dll
+
+    def __getattr__(self, name: str):
+        try:
+            return getattr(self._dll, name)
+        except AttributeError:
+            if name in _OPTIONAL_RTLSDR_SYMS:
+                stub = _CompatStub()
+                setattr(self, name, stub)
+                return stub
+            raise
+
+
+def _import_rtlsdr():
+    """Import pyrtlsdr.RtlSdr using our ranked librtlsdr loader instead of letting pyrtlsdrlib always shadow system libs."""
+    try:
+        import pyrtlsdrlib as _pyrtlsdrlib
+    except ImportError:
+        _pyrtlsdrlib = None
+    dll, lib_path = _select_librtlsdr(
+        _discover_librtlsdr_candidates(_pyrtlsdrlib),
+        env_override=os.environ.get("FALCONSDR_LIBRTLSDR", "").strip(),
+    )
+    if dll is None:
+        from rtlsdr import RtlSdr as _RtlSdr
+        return _RtlSdr, ""
+    wrapped = _CompatRtlSdrDll(dll)
+    if _pyrtlsdrlib is not None:
+        orig_loader = _pyrtlsdrlib.load_librtlsdr
+        _pyrtlsdrlib.load_librtlsdr = lambda: wrapped
+        try:
+            from rtlsdr import RtlSdr as _RtlSdr
+            return _RtlSdr, lib_path
+        finally:
+            _pyrtlsdrlib.load_librtlsdr = orig_loader
+    shim = types.ModuleType("pyrtlsdrlib")
+    shim.load_librtlsdr = lambda: wrapped
+    sys.modules["pyrtlsdrlib"] = shim
+    try:
+        from rtlsdr import RtlSdr as _RtlSdr
+        return _RtlSdr, lib_path
+    finally:
+        if sys.modules.get("pyrtlsdrlib") is shim:
+            del sys.modules["pyrtlsdrlib"]
+
+
+# Native librtlsdr via pyrtlsdr (+ ranked system/bundled/pyrtlsdrlib loader - gotcha 16, issue #20).
 # Broad except: a missing shared library raises OSError, not ImportError.
+RTLSDR_LIB_PATH = ""
 try:
-    from rtlsdr import RtlSdr
+    RtlSdr, RTLSDR_LIB_PATH = _import_rtlsdr()
     HAVE_RTLSDR_NATIVE = True
 except Exception:  # noqa: BLE001
     HAVE_RTLSDR_NATIVE = False
@@ -41,6 +259,7 @@ RTLSDR_NATIVE_DRIVER = "rtlsdr_native"
 #: config.device.driver value selecting RtlTcpBackend: an RTL-SDR served over the network by rtl_tcp
 #: (device_args "host=...,port=..."), gotcha 56.
 RTLTCP_DRIVER = "rtl_tcp"
+SPYSERVER_DRIVER = "spyserver"
 
 
 # Reopening the dongle within seconds of closing it has crashed the process
@@ -911,6 +1130,203 @@ class RtlTcpBackend(SdrBackend):
         self._close_socket()
 
 
+# ---------------------------------------------------------------- SpyServer (network Airspy / RTL-SDR)
+_SPYSERVER_DEFAULT_PORT = 5555
+_SPYSERVER_PROTOCOL_VERSION = (2 << 24) | (0 << 16) | 1700
+_SPYSERVER_CMD_HELLO = 0
+_SPYSERVER_CMD_SET_SETTING = 2
+_SPYSERVER_SETTING_STREAMING_MODE = 0
+_SPYSERVER_SETTING_STREAMING_ENABLED = 1
+_SPYSERVER_SETTING_GAIN = 2
+_SPYSERVER_SETTING_IQ_FORMAT = 100
+_SPYSERVER_SETTING_IQ_FREQUENCY = 101
+_SPYSERVER_SETTING_IQ_DECIMATION = 102
+_SPYSERVER_SETTING_IQ_DIGITAL_GAIN = 103
+_SPYSERVER_STREAM_MODE_IQ_ONLY = 1
+_SPYSERVER_FORMAT_UINT8 = 1
+_SPYSERVER_FORMAT_INT16 = 2
+_SPYSERVER_FORMAT_FLOAT = 4
+_SPYSERVER_MSG_DEVICE_INFO = 0
+_SPYSERVER_MSG_CLIENT_SYNC = 1
+_SPYSERVER_MSG_UINT8_IQ = 100
+_SPYSERVER_MSG_INT16_IQ = 101
+_SPYSERVER_MSG_FLOAT_IQ = 103
+_SPYSERVER_MAX_BODY = 4 * 1024 * 1024
+
+
+def parse_spyserver_args(device_args: str) -> tuple[str, int]:
+    """``host``, ``host:port``, ``[ipv6]:port``, or ``host=...,port=...`` -> (host, port). Default port 5555."""
+    s = (device_args or "").strip()
+    if not s:
+        raise RuntimeError(tr("No SpyServer address set - enter the host (and port) of the SpyServer."))
+    if "=" in s:
+        kv = {k.strip(): v.strip() for k, v in (p.split("=", 1) for p in s.split(",") if "=" in p)}
+        host, port_s, sep = kv.get("host", ""), kv.get("port", ""), ("port" in kv)
+    else:
+        host, sep, port_s = (s[1:].partition("]:") if s.startswith("[") and "]:" in s
+                             else (s.strip("[]"), "", "") if s.startswith("[")
+                             else s.rpartition(":") if s.count(":") == 1
+                             else (s, "", ""))
+    if not host.strip():
+        raise RuntimeError(tr("No SpyServer address set - enter the host (and port) of the SpyServer."))
+    if not sep:
+        return host.strip(), _SPYSERVER_DEFAULT_PORT
+    try:
+        port = int(port_s)
+        if not 1 <= port <= 65535:
+            raise ValueError
+    except ValueError as exc:
+        raise RuntimeError(tr("The SpyServer port must be a number between 1 and 65535.")) from exc
+    return host.strip(), port
+
+
+class SpyServerBackend(SdrBackend):
+    """Network receiver speaking the Airspy SpyServer TCP protocol (experimental).
+
+    Zero native libraries or drivers needed on any OS (pure Python TCP, matching SDR++ spyserver_source).
+    Supports UINT8, INT16 and FLOAT IQ streams from remote Airspy, Airspy HF+ and RTL-SDR servers.
+    """
+    label = SPYSERVER_DRIVER
+    streaming = True
+
+    def __init__(self, device_args: str, sample_rate: float, gain_mode: str, gain_db: float, bias_tee: bool = False):
+        host, port = parse_spyserver_args(device_args)
+        self.addr = f"{host}:{port}"
+        self.bias_tee = False
+        self._buf = bytearray()
+        self._sock: socket.socket | None = None
+        try:
+            self._sock = socket.create_connection((host, port), timeout=_RTLTCP_CONNECT_S)
+            self._sock.settimeout(_RTLTCP_READ_TIMEOUT_S)
+            try:
+                self._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+        except OSError as exc:
+            raise RuntimeError(tr("Can't connect to SpyServer at {addr} ({error}).").format(addr=self.addr, error=exc)) from exc
+
+        try:
+            hello = struct.pack("<I", _SPYSERVER_PROTOCOL_VERSION) + b"FalconSDR"
+            self._send_cmd(_SPYSERVER_CMD_HELLO, hello)
+            info = self._wait_device_info()
+            max_rate = max(1, info["max_rate"])
+            min_decim = max(0, min(info["min_decim"], 24))
+            max_decim = max(min_decim, min(info["decim_stages"], 24))
+            decim = min(range(min_decim, max_decim + 1), key=lambda d: abs((max_rate / (1 << d)) - sample_rate))
+            self.sample_rate = float(max_rate) / (1 << decim)
+            max_gain = max(1, info["max_gain_index"])
+            self.gain_range_db = (0.0, float(max_gain))
+            self._center_hz = max(info["min_freq"], min(info["max_freq"], 121_500_000)) if info["max_freq"] > 0 else 121_500_000
+
+            fmt = info["forced_format"] if info["forced_format"] in (_SPYSERVER_FORMAT_UINT8, _SPYSERVER_FORMAT_INT16, _SPYSERVER_FORMAT_FLOAT) else _SPYSERVER_FORMAT_INT16
+            self._set_setting(_SPYSERVER_SETTING_STREAMING_MODE, _SPYSERVER_STREAM_MODE_IQ_ONLY)
+            self._set_setting(_SPYSERVER_SETTING_IQ_FORMAT, fmt)
+            self._set_setting(_SPYSERVER_SETTING_IQ_DECIMATION, decim)
+            self._set_setting(_SPYSERVER_SETTING_IQ_DIGITAL_GAIN, 0)
+            self._set_setting(_SPYSERVER_SETTING_IQ_FREQUENCY, int(self._center_hz))
+            self.set_gain(gain_mode, gain_db)
+            self._set_setting(_SPYSERVER_SETTING_STREAMING_ENABLED, 1)
+        except Exception:
+            self.close()
+            raise
+
+    def _send_cmd(self, cmd_type: int, body: bytes) -> None:
+        if self._sock is None:
+            raise RuntimeError(tr("SpyServer connection is closed"))
+        try:
+            self._sock.sendall(struct.pack("<II", cmd_type, len(body)) + body)
+        except OSError as exc:
+            raise RuntimeError(tr("SpyServer connection lost ({error})").format(error=exc)) from exc
+
+    def _set_setting(self, setting: int, value: int) -> None:
+        self._send_cmd(_SPYSERVER_CMD_SET_SETTING, struct.pack("<II", int(setting), int(value)))
+
+    def _recv_exact(self, n: int) -> bytes:
+        assert self._sock is not None
+        out = bytearray(n)
+        view = memoryview(out)
+        got = 0
+        while got < n:
+            try:
+                k = self._sock.recv_into(view[got:])
+            except socket.timeout as exc:
+                raise RuntimeError(tr("SpyServer sent no data for {s:g} s - connection lost or not responding").format(
+                    s=_RTLTCP_READ_TIMEOUT_S)) from exc
+            except OSError as exc:
+                raise RuntimeError(tr("SpyServer connection lost ({error})").format(error=exc)) from exc
+            if k == 0:
+                raise RuntimeError(tr("SpyServer closed the connection"))
+            got += k
+        return bytes(out)
+
+    def _recv_message(self) -> tuple[int, int, bytes]:
+        hdr = self._recv_exact(20)
+        _proto, msg_type_raw, _stream_type, _seq, body_size = struct.unpack("<5I", hdr)
+        if body_size > _SPYSERVER_MAX_BODY:
+            raise RuntimeError(tr("{addr} is not a SpyServer (unexpected packet size).").format(addr=self.addr))
+        body = self._recv_exact(body_size) if body_size else b""
+        return msg_type_raw & 0xFFFF, (msg_type_raw >> 16) & 0xFFFF, body
+
+    def _wait_device_info(self) -> dict:
+        deadline = time.monotonic() + _RTLTCP_CONNECT_S
+        while time.monotonic() < deadline:
+            mtype, _mflags, body = self._recv_message()
+            if mtype == _SPYSERVER_MSG_DEVICE_INFO and len(body) >= 48:
+                vals = struct.unpack("<12I", body[:48])
+                return {
+                    "device_type": vals[0], "serial": vals[1], "max_rate": vals[2], "max_bw": vals[3],
+                    "decim_stages": vals[4], "gain_stages": vals[5], "max_gain_index": vals[6],
+                    "min_freq": vals[7], "max_freq": vals[8], "resolution": vals[9],
+                    "min_decim": vals[10], "forced_format": vals[11],
+                }
+        raise RuntimeError(tr("SpyServer at {addr} did not send device info.").format(addr=self.addr))
+
+    def set_frequency(self, freq_hz: float) -> None:
+        self._center_hz = int(round(freq_hz))
+        self._set_setting(_SPYSERVER_SETTING_IQ_FREQUENCY, self._center_hz)
+        self._buf.clear()
+
+    def set_gain(self, gain_mode: str, gain_db: float) -> None:
+        hi = int(self.gain_range_db[1])
+        idx = hi // 2 if gain_mode == "auto" else max(0, min(hi, int(round(gain_db))))
+        self._set_setting(_SPYSERVER_SETTING_GAIN, idx)
+
+    def read(self, num_samples: int) -> np.ndarray:
+        need_bytes = num_samples * 8
+        while len(self._buf) < need_bytes:
+            mtype, mflags, body = self._recv_message()
+            if not body:
+                continue
+            gain = 10.0 ** (mflags / 20.0) if mflags else 1.0
+            if mtype == _SPYSERVER_MSG_INT16_IQ:
+                arr = np.frombuffer(body, dtype="<i2").astype(np.float32) * np.float32(1.0 / (32768.0 * gain))
+                self._buf.extend(arr.tobytes())
+            elif mtype == _SPYSERVER_MSG_UINT8_IQ:
+                arr = (np.frombuffer(body, dtype=np.uint8).astype(np.float32) - np.float32(128.0)) * np.float32(1.0 / (128.0 * gain))
+                self._buf.extend(arr.tobytes())
+            elif mtype == _SPYSERVER_MSG_FLOAT_IQ:
+                arr = np.frombuffer(body, dtype="<f4")
+                if gain != 1.0:
+                    arr = arr * np.float32(1.0 / gain)
+                self._buf.extend(arr.astype(np.float32, copy=False).tobytes())
+        chunk = bytes(self._buf[:need_bytes])
+        del self._buf[:need_bytes]
+        return np.frombuffer(chunk, dtype=np.complex64).copy()
+
+    def close(self) -> None:
+        sock, self._sock = self._sock, None
+        if sock is not None:
+            try:
+                sock.sendall(struct.pack("<IIII", _SPYSERVER_CMD_SET_SETTING, 8, _SPYSERVER_SETTING_STREAMING_ENABLED, 0))
+            except OSError:
+                pass
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            sock.close()
+
+
 def _read_serial(lib, index: int) -> str:
     """One dongle's USB serial string (raises if it can't be opened)."""
     from ctypes import c_ubyte
@@ -923,7 +1339,15 @@ def _read_serial(lib, index: int) -> str:
 #: Per hardware family: the driver values that open it - the one tried first, then the other ways.
 #: RTL-SDR is native first (librtlsdr, the path used and measured most); HackRF/Airspy go through
 #: SoapySDR first and have the experimental native backend (sdr_native.py) as the alternative.
-_NATIVE_ONLY_FAMILIES = {"hackrf_native": "hackrf", "airspy_native": "airspy", "sdrplay_native": "sdrplay"}
+_NATIVE_ONLY_FAMILIES = {
+    "hackrf_native": "hackrf",
+    "airspy_native": "airspy",
+    "airspyhf_native": "airspyhf",
+    "hydrasdr_native": "hydrasdr",
+    "bladerf_native": "bladerf",
+    "plutosdr_native": "plutosdr",
+    "sdrplay_native": "sdrplay",
+}
 
 
 def device_family(driver: str) -> str:
@@ -935,8 +1359,12 @@ def device_family(driver: str) -> str:
 
 
 def device_method(driver: str) -> str:
-    return {RTLSDR_NATIVE_DRIVER: "librtlsdr", RTLTCP_DRIVER: "rtl_tcp", "hackrf_native": "libhackrf", "airspy_native": "libairspy",
-            "sdrplay_native": "sdrplay_api"}.get(driver, "soapy")
+    return {
+        RTLSDR_NATIVE_DRIVER: "librtlsdr", RTLTCP_DRIVER: "rtl_tcp", SPYSERVER_DRIVER: "spyserver",
+        "hackrf_native": "libhackrf", "airspy_native": "libairspy", "airspyhf_native": "libairspyhf",
+        "hydrasdr_native": "libhydrasdr", "bladerf_native": "libbladeRF", "plutosdr_native": "libiio",
+        "sdrplay_native": "sdrplay_api",
+    }.get(driver, "soapy")
 
 
 def enumerate_devices() -> list[dict]:
@@ -957,17 +1385,27 @@ def open_real_backend(driver: str, device_args: str, sample_rate: float, gain_mo
 
     "auto" means an RTL-SDR: librtlsdr first, SoapySDR if that fails or isn't installed. A config saved
     with SoapySDR's "rtlsdr" driver opens through librtlsdr on a machine without SoapySDR, and likewise
-    "hackrf"/"airspy" through libhackrf/libairspy, so the same config.json works across machines. An
+    "hackrf"/"airspy"/... through their native libraries, so the same config.json works across machines. An
     explicitly chosen way that fails raises (gotcha 8): the UI offers the other way, nothing switches
     silently."""
     if driver == RTLTCP_DRIVER:
         return RtlTcpBackend(device_args, sample_rate, gain_mode, gain_db, bias_tee)
+    if driver == SPYSERVER_DRIVER:
+        return SpyServerBackend(device_args, sample_rate, gain_mode, gain_db, bias_tee)
     if driver == "sdrplay_native" or (driver == "sdrplay" and not HAVE_SOAPY):     # the SDRplay API (sdr_sdrplay.py)
         from .sdr_sdrplay import SdrplayBackend
         return SdrplayBackend(device_args, sample_rate, gain_mode, gain_db, bias_tee, antenna)
-    if driver in _NATIVE_ONLY_FAMILIES or (driver in ("hackrf", "airspy") and not HAVE_SOAPY):
+    if driver in _NATIVE_ONLY_FAMILIES or (driver in ("hackrf", "airspy", "airspyhf", "hydrasdr", "bladerf", "plutosdr") and not HAVE_SOAPY):
         from . import sdr_native
-        cls = sdr_native.HackRfBackend if driver.startswith("hackrf") else sdr_native.AirspyBackend
+        fam = _NATIVE_ONLY_FAMILIES.get(driver, driver)
+        cls = {
+            "hackrf": sdr_native.HackRfBackend,
+            "airspy": sdr_native.AirspyBackend,
+            "airspyhf": sdr_native.AirspyHfBackend,
+            "hydrasdr": sdr_native.HydraSdrBackend,
+            "bladerf": sdr_native.BladeRfBackend,
+            "plutosdr": sdr_native.PlutoSdrBackend,
+        }[fam]
         return cls(device_args, sample_rate, gain_mode, gain_db, bias_tee)
     if driver == RTLSDR_NATIVE_DRIVER or (driver == "rtlsdr" and not HAVE_SOAPY):
         return RtlSdrBackend(device_args, sample_rate, gain_mode, gain_db, bias_tee, async_read)

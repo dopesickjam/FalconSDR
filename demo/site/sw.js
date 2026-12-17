@@ -6,13 +6,14 @@
 
 const RATE = 12500;
 const STATE_KEY = '/demo/state.json';
-const STATE_VERSION = 5;  // bump when saved state stops matching the code (clip ids, defaults)
-// Two virtual receivers; picking one sets its capture width (demo.js).
+const STATE_VERSION = 6;  // bump when saved state stops matching the code (clip ids, defaults)
+// Virtual receivers; picking one sets its capture width (demo.js).
 const DEVICES = [
   { driver: 'demo-rtl', label: 'Demo RTL-SDR (simulated, 2.4 MHz)', rate: 2.4e6, gain: [0, 49.6] },
   { driver: 'demo-wide', label: 'Demo wideband SDR (simulated, 10 MHz)', rate: 10e6, gain: [0, 59] },
-  // The app's "Network receiver (rtl_tcp)": the address field is real UI, nothing is contacted - it scans like the first one.
+  // The app's network receivers: the address field is real UI, nothing is contacted - they scan like the first one.
   { driver: 'rtl_tcp', label: 'Network receiver (rtl_tcp)', rate: 2.4e6, gain: [0, 49.6] },
+  { driver: 'spyserver', label: 'Network receiver (SpyServer, experimental)', rate: 2.5e6, gain: [0, 21] },
 ];
 const KEEPALIVE_S = 5;
 
@@ -154,6 +155,12 @@ function defaultConfig() {
   c.squelch_offset_db = -3;
   // The question would stack on the demo's welcome dialog, and there is nothing to update here: Settings -> Updates says so.
   c.updates = { check: true };
+  // Pre-seed one fictional home water meter so wM-Bus meters works out of the box in the demo.
+  c.addons.options = {
+    ...(c.addons.options || {}),
+    rtl_433: { band: '433', bands: ['433', '868', 'wmbus'], custom_mhz: '', hop_s: 30, gain: '', ppm: 0, units: 'native', sample_rate: '', remotes: false, extra_decoders: [] },
+    wmbusmeters: { meters: [{ name: 'Home water meter', id: '01133593', driver: 'auto', key: '' }], gain: '', ppm: 0 },
+  };
   return c;
 }
 
@@ -169,7 +176,7 @@ function freshState(old) {
       channel(132.85, 'Falcon Radar', 'AM'), channel(446.03125, 'PMR 3', 'NFM'), channel(145.5, '2 m calling', 'NFM'),
       channel(99.9, 'Radio Demo FM', 'WFM'), channel(103.7, 'Falcon FM', 'WFM'),
       channel(138.775, 'Range Control', 'AM'), channel(251.15, 'Falcon Ops', 'AM'),
-      channel(156.8, 'Marine 16', 'NFM'), channel(156.625, 'Marine 72', 'NFM'), channel(438.725, 'SR0DEMO repeater', 'NFM'),
+      channel(156.8, 'Marine 16', 'FM'), channel(156.625, 'Marine 72', 'FM'), channel(438.725, 'SR0DEMO repeater', 'NFM'),
     ],
     blacklist: [],
     presets: clone(FX.presets),
@@ -463,6 +470,7 @@ function closeSlot(slot) {
   if (slot.src.loop) e.offset = Math.floor((slot.startT * RATE) % CLIPS.clips[e.loopClip].samples);
   st.library.push(e);
   queueTranscript(e);
+  axRecorded(e);
   save();
 }
 
@@ -669,19 +677,37 @@ function queueTranscript(e) {
 function finishTranscripts() {
   let changed = false;
   for (const e of st.library) {
-    if (e.queuedAt && Date.now() - e.queuedAt > 3500) { e.queuedAt = 0; e.transcript = transcriptFor(e); changed = true; }
+    if (e.queuedAt && Date.now() - e.queuedAt > 3500) { e.queuedAt = 0; e.transcript = transcriptFor(e); changed = true; axTranscribed(e); }
   }
+  axExpireWaits();
   if (changed) save();
 }
 
-const names = () => new Map(st.channels.map((c) => [Math.round(c.freq_hz / 1000), c.name]));
+const freqTag = (hz) => {
+  const n = Math.round(hz);
+  if (!n) return '0';
+  return n % 1000 === 0 ? String(Math.round(n / 1000)) : (n / 1000).toFixed(3).replace(/0+$/, '');
+};
+const parseFreqTagHz = (tag) => {
+  const n = Number(tag);
+  return Number.isFinite(n) && n >= 0 ? Math.round(n * 1000) : null;
+};
+const lookupName = (hz) => {
+  if (!hz) return '';
+  let best = '', dist = 501;
+  for (const c of st.channels) {
+    const d = Math.abs(c.freq_hz - hz);
+    if (d < dist) { dist = d; best = c.name; }
+  }
+  return best;
+};
 const khz = (e) => Math.round(e.f / 1000);
 const iso = (ts) => new Date(ts).toISOString().replace('Z', '+00:00');
 const sizeOf = (e) => 44 + e.samples * 2;
 
-function item(e, nm) {
+function item(e) {
   return {
-    id: e.id, freq_khz: khz(e), name: nm.get(khz(e)) || '', manual: e.f === 0, time: iso(e.ts), size: sizeOf(e),
+    id: e.id, freq_khz: khz(e), freq_hz: e.f, name: lookupName(e.f), manual: e.f === 0, time: iso(e.ts), size: sizeOf(e),
     duration: Math.round((e.samples / RATE) * 100) / 100, quality: e.quality, snr: e.snr, clipping: 0,
     transcript: e.transcript, queued: !!e.queuedAt, favorite: e.favorite, mirrored: false,
   };
@@ -690,22 +716,21 @@ function item(e, nm) {
 function select(q) {
   const sel = q.getAll('sel').filter((s) => s && s !== 'all');
   const bands = sel.filter((s) => s.startsWith('band:')).map((s) => s.slice(5).split('-').map(Number));
-  const freqs = new Set(sel.filter((s) => s.startsWith('freq:')).map((s) => +s.slice(5)));
+  const freqsHz = new Set(sel.filter((s) => s.startsWith('freq:')).map((s) => parseFreqTagHz(s.slice(5))).filter((x) => x !== null));
   const langs = new Set(sel.filter((s) => s.startsWith('lang:')).map((s) => s.slice(5)));
   const fav = sel.includes('fav');
   const text = (q.get('q') || '').trim().toLowerCase();
   const since = q.get('since') ? +q.get('since') : null, until = q.get('until') ? +q.get('until') : null;
   const minq = +(q.get('minq') || 0);
-  const nm = names();
   return st.library.filter((e) => {
     if (sel.length) {
       const lang = (e.transcript && e.transcript.language) || '';
-      if (!((fav && e.favorite) || freqs.has(khz(e)) || langs.has(lang) || bands.some(([lo, hi]) => lo <= khz(e) * 1000 && khz(e) * 1000 <= hi))) return false;
+      if (!((fav && e.favorite) || freqsHz.has(e.f) || langs.has(lang) || bands.some(([lo, hi]) => lo <= e.f && e.f <= hi))) return false;
     }
     if (since !== null && e.ts / 1000 < since) return false;
     if (until !== null && e.ts / 1000 > until) return false;
     if (minq > 0 && e.quality < minq) return false;
-    if (text && !`${e.id} ${(e.f / 1e6).toFixed(3)} ${nm.get(khz(e)) || ''} ${(e.transcript && e.transcript.text) || ''}`.toLowerCase().includes(text)) return false;
+    if (text && !`${e.id} ${(e.f / 1e6).toFixed(5)} ${(e.f / 1e6).toFixed(3)} ${lookupName(e.f)} ${(e.transcript && e.transcript.text) || ''}`.toLowerCase().includes(text)) return false;
     return true;
   });
 }
@@ -715,10 +740,10 @@ function query(q) {
   const sort = q.get('sort') || 'new';
   const by = { quality: (a, b) => b.quality - a.quality, old: (a, b) => a.ts - b.ts, long: (a, b) => b.samples - a.samples }[sort] || ((a, b) => b.ts - a.ts);
   rows.sort(by);
-  const offset = +(q.get('offset') || 0), limit = Math.min(+(q.get('limit') || 100), 500), nm = names();
+  const offset = +(q.get('offset') || 0), limit = Math.min(+(q.get('limit') || 100), 500);
   return {
     total: rows.length, total_bytes: rows.reduce((a, e) => a + sizeOf(e), 0),
-    items: rows.slice(offset, offset + limit).map((e) => item(e, nm)),
+    items: rows.slice(offset, offset + limit).map((e) => item(e)),
     pending: st.library.filter((e) => e.queuedAt).length,
   };
 }
@@ -735,27 +760,27 @@ function groupBy(list, key) {
 }
 
 function facets() {
-  const nm = names(), lib = st.library;
+  const lib = st.library;
   return {
     total: lib.length,
     favorites: lib.filter((e) => e.favorite).length,
-    frequencies: [...groupBy(lib, khz)].map(([f, g]) => ({ key: `freq:${f}`, freq_khz: f, name: nm.get(f) || '', ...agg(g) })),
-    bands: st.presets.map((p) => [p, lib.filter((e) => p.start_hz <= khz(e) * 1000 && khz(e) * 1000 <= p.stop_hz)]).filter(([, g]) => g.length)
+    frequencies: [...groupBy(lib, (e) => e.f)].map(([f, g]) => ({ key: `freq:${freqTag(f)}`, freq_khz: Math.round(f / 1000), freq_hz: f, name: lookupName(f), ...agg(g) })),
+    bands: st.presets.map((p) => [p, lib.filter((e) => p.start_hz <= e.f && e.f <= p.stop_hz)]).filter(([, g]) => g.length)
       .map(([p, g]) => ({ key: `band:${p.start_hz}-${p.stop_hz}`, label: p.label, start_hz: p.start_hz, ...agg(g) })),
     languages: [...groupBy(lib, (e) => (e.transcript && e.transcript.language) || '')].map(([l, g]) => ({ key: `lang:${l}`, language: l, ...agg(g) })),
   };
 }
 
 function stats(q) {
-  const recs = select(q), utc = q.get('utc') === '1', nm = names();
+  const recs = select(q), utc = q.get('utc') === '1';
   const parts = (e) => {
     const d = new Date(e.ts);
     return utc ? [d.toISOString().slice(0, 10), d.getUTCHours(), (d.getUTCDay() + 6) % 7]
       : [`${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`, d.getHours(), (d.getDay() + 6) % 7];
   };
   const dur = (e) => e.samples / RATE;
-  const freqs = [...groupBy(recs, khz)].map(([f, g]) => ({
-    freq_khz: f, name: nm.get(f) || '', count: g.length, quality: agg(g).quality, duration: g.reduce((a, e) => a + dur(e), 0), last: agg(g).last,
+  const freqs = [...groupBy(recs, (e) => e.f)].map(([f, g]) => ({
+    key: `freq:${freqTag(f)}`, freq_khz: Math.round(f / 1000), freq_hz: f, name: lookupName(f), count: g.length, quality: agg(g).quality, duration: g.reduce((a, e) => a + dur(e), 0), last: agg(g).last,
   })).sort((a, b) => b.count - a.count);
   const perDay = [...groupBy(recs, (e) => parts(e)[0])].map(([d, g]) => [d, g.length]).sort();
   const perHour = Array.from({ length: 24 }, (_, h) => [h, recs.filter((e) => parts(e)[1] === h).length]);
@@ -765,7 +790,7 @@ function stats(q) {
     summary: {
       count: recs.length, duration: recs.reduce((a, e) => a + dur(e), 0), from: ts.length ? iso(Math.min(...ts)) : null, to: ts.length ? iso(Math.max(...ts)) : null,
       quality: recs.length ? Math.round((recs.reduce((a, e) => a + e.quality, 0) / recs.length) * 10) / 10 : 0,
-      frequencies: freqs.length, busiest: freqs.length ? freqs[0].freq_khz : null,
+      frequencies: freqs.length, busiest: freqs.length ? freqs[0].freq_khz : null, busiest_hz: freqs.length ? freqs[0].freq_hz : null,
     },
     frequencies: freqs, per_day: perDay, per_hour: perHour, per_weekday: perWeekday,
   };
@@ -883,7 +908,7 @@ function live(since = Infinity) {
     solo_band: sim.solo, schedule_active: activeIndices(st.config), uncovered: uncovered(), clock: `${pad(d.getHours())}:${pad(d.getMinutes())}`,
     spectrum: spectrum(), log: log.filter((e) => e.id > since), audio_rate: RATE,
     demo_birdie: !!(primary && primary.src.birdie),
-    addon: ax.running || '', addons: ax.running ? [{ id: ax.running, receiver: 0 }] : [], addon_since: ax.since, notify_seq: ax.seq, schedule_now: axScheduleNow(),
+    addon: ax.running || '', addons: ax.running ? [{ id: ax.running, receiver: 0 }] : [], addon_tuning: ax.running ? axLiveTuning(ax.running) : null, addon_since: ax.since, notify_seq: ax.seq, schedule_now: axScheduleNow(),
     update: '',     // the demo always is the newest version
   };
 }
@@ -892,11 +917,11 @@ function live(since = Infinity) {
 function settings() {
   return {
     version: FX.version, config: st.config, channels: st.channels, blacklist: st.blacklist, presets: st.presets,
-    // Like Controller.devices(): the network entry carries the typed address while it is the chosen one, or the UI loses it.
-    devices: DEVICES.map((d) => ({ driver: d.driver, args: d.driver === 'rtl_tcp' && st.config.device.driver === 'rtl_tcp' ? st.config.device.device_args || '' : '', label: tr(d.label), rate: d.rate })),
+    // Like Controller.devices(): network entries carry the typed address while chosen, or the UI loses it.
+    devices: DEVICES.map((d) => ({ driver: d.driver, args: (d.driver === 'rtl_tcp' || d.driver === 'spyserver') && st.config.device.driver === d.driver ? st.config.device.device_args || '' : '', label: tr(d.label), rate: d.rate })),
     languages: FX.languages,
     capabilities: { demo: true, addon_messages: true, ffmpeg: true, transcription_installed: true, digital: false, platform: 'linux', autostart: null,
-      soapy: false, usb_seen: [], native: { hackrf: false, airspy: false, sdrplay: { loads: false, version: '', error: '' } } },
+      soapy: false, usb_seen: [], native: { hackrf: false, airspy: false, airspyhf: false, hydrasdr: false, bladerf: false, plutosdr: false, sdrplay: { loads: false, version: '', error: '' } } },
     curated: FX.curated, mode: 'local', password_set: false,
   };
 }
@@ -1005,7 +1030,7 @@ const AX_PROTOCOLS = [
   { id: 222, name: 'Rubicson Pool Thermometer 48942', default: true }, { id: 242, name: 'Baldr / RainPoint rain gauge.', default: false },
 ];
 
-const ax = { ring: [], link: [], nextId: Date.now(), hours: new Map(), running: null, since: 0, byTimer: false, resume: false, genAt: 0, next: [], counts: {}, notices: [], seq: Date.now(), cool: new Map(), sensors: null };
+const ax = { ring: [], link: [], nextId: Date.now(), hours: new Map(), running: null, since: 0, byTimer: false, resume: false, genAt: 0, next: [], counts: {}, notices: [], seq: Date.now(), cool: new Map(), sensors: null, ncounts: {}, waits: [] };
 
 function axRng(seed) {   // mulberry32: the same history every time the worker starts
   let a = seed >>> 0;
@@ -1088,6 +1113,7 @@ function axValue(spec, r, now) {
 }
 function axSensor(dev, r, now) {
   const ev = clone(dev.event);
+  if (!ev.freq_hz) ev.freq_hz = (ev.model === 'Toyota' || ev.model === 'Fineoffset-WH51') ? 868300000 : 433920000;
   for (const [key, spec] of Object.entries(dev.gen)) {
     const v = axValue(spec, r, now);
     if (key in ev.fields) ev.fields[key] = v;
@@ -1127,13 +1153,18 @@ function axRecord(e) {
     if ('lat' in e && 'lon' in e) b.pos += 1;
   }
   if (e.kind === 'sensor') {
-    const s = (b.sensors[who] ||= { n: 0, last: 0, vn: 0, vsum: 0 });
-    s.n += 1; s.last = Math.max(s.last, e.ts); s.cat = e.category || 'other';
+    const s = (b.sensors[who] ||= { n: 0, first: e.ts, last: 0, vn: 0, vsum: 0, changes: 0 });
+    s.n += 1; s.first = Math.min(s.first ?? e.ts, e.ts); s.last = Math.max(s.last, e.ts); s.cat = e.category || 'other';
     const main = (e.readings || []).find((x) => x.key === e.primary);
-    if (main) {
+    if (main && typeof main.value === 'number') {
       s.pl = main.label; s.pu = main.unit;
       s.vmin = Math.min(s.vmin ?? main.value, main.value); s.vmax = Math.max(s.vmax ?? main.value, main.value);
       s.vn += 1; s.vsum += main.value;
+      if (s.vfirstAt === undefined || e.ts < s.vfirstAt) { s.vfirst = main.value; s.vfirstAt = e.ts; }
+      if (s.vlastAt === undefined || e.ts >= s.vlastAt) {
+        if (s.vlast !== undefined && main.value !== s.vlast) s.changes = (s.changes || 0) + 1;
+        s.vlast = main.value; s.vlastAt = e.ts;
+      }
     }
     const batt = (e.fields || {}).battery_ok;
     if (batt !== undefined && batt !== null) s.batt = batt ? 1 : 0;
@@ -1155,10 +1186,22 @@ function axSnapshot(days) {
       for (const key of ['freq', 'labels', 'types']) for (const [k, n] of Object.entries(b[key])) a[key][k] = (a[key][k] || 0) + n;
       for (const [k, [s, n]] of Object.entries(b.lvl)) { const t = (a.lvl[k] ||= [0, 0]); t[0] += s; t[1] += n; }
       for (const [name, s] of Object.entries(b.sensors)) {
-        const t = (a.sensors[name] ||= { n: 0, vn: 0, vsum: 0, last: 0 });
-        t.n += s.n; t.vn += s.vn; t.vsum += s.vsum; t.last = Math.max(t.last, s.last);
+        const t = (a.sensors[name] ||= { n: 0, vn: 0, vsum: 0, first: s.first ?? s.last, last: 0, changes: 0, series: [] });
+        t.n += s.n; t.vn += s.vn; t.vsum += s.vsum;
+        t.first = Math.min(t.first, s.first ?? s.last);
+        t.last = Math.max(t.last, s.last);
         if (s.last >= (t.seenAt || 0)) { t.seenAt = s.last; for (const k of ['cat', 'pl', 'pu']) if (k in s) t[k] = s[k]; }
-        if ('vmin' in s) { t.vmin = Math.min(t.vmin ?? s.vmin, s.vmin); t.vmax = Math.max(t.vmax ?? s.vmax, s.vmax); }
+        if ('vmin' in s) {
+          t.vmin = Math.min(t.vmin ?? s.vmin, s.vmin); t.vmax = Math.max(t.vmax ?? s.vmax, s.vmax);
+          const vf = s.vfirst ?? s.vmin, vl = s.vlast ?? s.vmax;
+          const vfa = s.vfirstAt ?? s.first ?? s.last, vla = s.vlastAt ?? s.last;
+          if (t.vfirstAt === undefined || vfa < t.vfirstAt) { t.vfirst = vf; t.vfirstAt = vfa; }
+          if (t.vlastAt === undefined || vla >= t.vlastAt) { t.vlast = vl; t.vlastAt = vla; }
+          if (t.prevVlast !== undefined && vf !== t.prevVlast) t.changes += 1;
+          t.changes += (s.changes || 0);
+          t.prevVlast = vl;
+          t.series.push([hour, vf, vl, s.vmin, s.vmax, s.n]);
+        }
         if ('batt' in s && s.last >= (t.battAt || 0)) { t.batt = s.batt; t.battAt = s.last; }
       }
     }
@@ -1170,9 +1213,17 @@ function axSnapshot(days) {
     delete a.lvl;
     a.labels = Object.entries(a.labels).sort((x, y) => y[1] - x[1]).slice(0, 20);
     a.types = Object.entries(a.types).sort((x, y) => y[1] - x[1]);
-    a.sensors = Object.entries(a.sensors).sort((x, y) => y[1].n - x[1].n).map(([device, s]) => ({
-      device, n: s.n, last: s.last, category: s.cat || 'other', label: s.pl || '', unit: s.pu || '', vmin: s.vmin ?? null, vmax: s.vmax ?? null,
-      vavg: s.vn ? Math.round((s.vsum / s.vn) * 100) / 100 : null, batt: s.batt ?? null }));
+    a.sensors = Object.entries(a.sensors).sort((x, y) => y[1].n - x[1].n).map(([device, s]) => {
+      const span = s.last - (s.first ?? s.last);
+      return {
+        device, n: s.n, first: s.first ?? s.last, last: s.last, category: s.cat || 'other', label: s.pl || '', unit: s.pu || '',
+        vmin: s.vmin ?? null, vmax: s.vmax ?? null, vavg: s.vn ? Math.round((s.vsum / s.vn) * 100) / 100 : null,
+        vfirst: s.vfirst ?? null, vlast: s.vlast ?? null,
+        vdelta: s.vfirst !== undefined && s.vlast !== undefined ? Math.round((s.vlast - s.vfirst) * 10000) / 10000 : null,
+        changes: s.changes || 0, interval_s: s.n >= 2 && span > 0 ? Math.round((span / (s.n - 1)) * 10) / 10 : null,
+        series: s.cat === 'meter' ? s.series : [], batt: s.batt ?? null,
+      };
+    });
   }
   return { days, days_available: available.size, addons: out };
 }
@@ -1192,8 +1243,68 @@ function axPublish(addon, pair, ts) {
 }
 
 // A week of past traffic and the last hours as messages, so Messages and Statistics have something to show from the first visit.
+function axWmbusMeter(ts, originTs) {
+  const base = (FX.addons.wmbus && FX.addons.wmbus[0]) || null;
+  if (!base) return null;
+  const ev = clone(base.event);
+  const meters = (st.config.addons.options && st.config.addons.options.wmbusmeters && st.config.addons.options.wmbusmeters.meters) || [];
+  const first = meters[0];
+  if (first) {
+    if (first.name) ev.model = first.name;
+    if (first.id) ev.device_id = first.id;
+  }
+  ev.freq_hz = 868950000;
+  // Realistic household water consumption: stepped ~0.005..0.025 m3 bursts during daytime hours.
+  const elapsedHours = Math.max(0, (ts - originTs) / 3600);
+  const day = Math.floor(elapsedHours / 24), h = elapsedHours % 24;
+  const diurnal = h < 6 ? 0.0 : h < 9 ? (h - 6) * 0.015 : h < 18 ? 0.045 + (h - 9) * 0.004 : h < 22 ? 0.081 + (h - 18) * 0.012 : 0.129;
+  const total = +(141.400 + day * 0.130 + diurnal).toFixed(3);
+  const rTotal = (ev.readings || []).find((x) => x.key === 'total_m3');
+  if (rTotal) rTotal.value = total;
+  if (ev.fields) ev.fields.total_m3 = total;
+  return [ev, `${ev.model} #${ev.device_id}: ${total.toFixed(3)} m³`];
+}
+const AX_RTL433_BANDS = { '433': [433.92], '868': [868.3], wmbus: [868.95], '315': [315.0], '345': [345.0], '915': [915.0], '433+868': [433.92, 868.3] };
+function axLiveTuning(id) {
+  const now = Date.now() / 1000;
+  if (id === 'wmbusmeters') {
+    return { active_freqs_hz: [868950000], all_freqs_hz: [868950000], center_hz: 868950000, window_index: 0, window_count: 1, hop_s: 0, next_hop_in_s: 0 };
+  }
+  if (id === 'vdl2') {
+    const fs = (st.config.addons.vdl2_frequencies_hz || [136725000, 136975000]).map(Number);
+    const center = fs.length ? Math.round((Math.min(...fs) + Math.max(...fs)) / 2) : 136975000;
+    return { active_freqs_hz: fs, all_freqs_hz: fs, center_hz: center, window_index: 0, window_count: fs.length ? 1 : 0, hop_s: 0, next_hop_in_s: 0 };
+  }
+  const opts = (st.config.addons.options && st.config.addons.options.rtl_433) || {};
+  const bands = Array.isArray(opts.bands) ? opts.bands : ['433'];
+  const mhz = [];
+  for (const b of bands) for (const f of (AX_RTL433_BANDS[b] || [])) if (!mhz.includes(f)) mhz.push(f);
+  for (const tok of String(opts.custom_mhz || '').split(/[\s,;]+/).filter(Boolean)) {
+    const f = Number(tok.replace(',', '.'));
+    if (Number.isFinite(f) && f >= 10 && f <= 6000 && !mhz.includes(f)) mhz.push(f);
+  }
+  const allHz = (mhz.length ? mhz : [433.92]).map((f) => Math.round(f * 1e6)).sort((a, b) => a - b);
+  // Group nearby channels within 75% of the active receiver's capture width into one simultaneous DDC window.
+  const maxSpan = Math.max(1.8e6, (st.config.device.sample_rate_hz || 2.4e6) * 0.75);
+  const wins = [];
+  for (const f of allHz) {
+    const w = wins[wins.length - 1];
+    if (w && f - w[0] <= maxSpan) w.push(f);
+    else wins.push([f]);
+  }
+  const hop = Math.max(5, Number(opts.hop_s) || 30);
+  const elapsed = Math.max(0, now - (ax.since || now));
+  const idx = wins.length > 1 ? Math.floor(elapsed / hop) % wins.length : 0;
+  const active = wins[idx] || [];
+  const center = active.length ? Math.round((active[0] + active[active.length - 1]) / 2) : 0;
+  const rem = wins.length > 1 ? Math.max(0, Math.ceil(hop - (elapsed % hop))) : 0;
+  return { active_freqs_hz: active, all_freqs_hz: allHz, center_hz: center, window_index: idx, window_count: wins.length, hop_s: hop, next_hop_in_s: rem };
+}
+
 function axSeed() {
   const now = Date.now() / 1000, r = axRng(20261116);
+  const origin = Math.floor(now / 3600) * 3600 - AX_HISTORY_DAYS * 86400;
+  ax.origin = origin;
   const traffic = (hour) => { const h = (hour / 3600) % 24; return 0.3 + 0.7 * Math.max(0, Math.sin((Math.PI * (h - 4)) / 16)); };
   const keepFrom = now - 3 * 3600;
   const add = (addon, pair, ts) => {     // history goes straight to the statistics; only the last hours become messages
@@ -1201,7 +1312,7 @@ function axSeed() {
     axRecord(e);
     if (ts >= keepFrom && !(e.kind === 'vdl2' && e.layer === 'link')) { e.id = ax.nextId++; ax.ring.push(e); }
   };
-  for (let t = Math.floor(now / 3600) * 3600 - AX_HISTORY_DAYS * 86400; t < now; t += 3600) {
+  for (let t = origin; t < now; t += 3600) {
     const f = traffic(t), end = Math.min(t + 3600, now);
     const times = (perHour) => Array.from({ length: Math.round(perHour * f * (0.7 + r() * 0.6)) }, () => t + r() * (end - t)).sort((a, b) => a - b);
     times(16).forEach((ts) => add('acars', axAcars(r, ts), ts));
@@ -1215,6 +1326,11 @@ function axSeed() {
     const night = hourOfDay >= 22 || hourOfDay < 2, lastRun = t > now - 3 * 3600 && t < now - 1.2 * 3600;
     const limit = Math.min(end, now - 1.2 * 3600);       // the last run ended a while ago
     if (night || lastRun) for (const dev of axSensors()) for (let ts = t + r() * dev.every; ts < limit; ts += dev.every * (0.85 + r() * 0.3)) add('rtl_433', axSensor(dev, r, ts), ts);
+    // Home water meter (wM-Bus): a few readings per hour across the week so Statistics shows usage & hourly chart.
+    for (let ts = t + 600 + r() * 300; ts < end; ts += 1800) {
+      const m = axWmbusMeter(ts, origin);
+      if (m) add('wmbusmeters', m, ts);
+    }
   }
   ax.ring.sort((a, b) => a.ts - b.ts);
   ax.ring.forEach((e) => { e.id = ax.nextId++; });
@@ -1245,6 +1361,21 @@ function axTick(now) {
       if (ax.next[i] === undefined) ax.next[i] = now + r() * Math.min(dev.every, 12);
       if (now >= ax.next[i]) { axPublish('rtl_433', axSensor(dev, r, now), now); ax.next[i] = now + dev.every * (0.85 + r() * 0.3); }
     });
+    const rOpts = (st.config.addons.options && st.config.addons.options.rtl_433) || {};
+    const wMeters = (st.config.addons.options && st.config.addons.options.wmbusmeters && st.config.addons.options.wmbusmeters.meters) || [];
+    const hasWmbus = wMeters.length > 0 && ((Array.isArray(rOpts.bands) && rOpts.bands.includes('wmbus')) || /\b868[.,]95\b/.test(String(rOpts.custom_mhz || '')));
+    if (hasWmbus && r() < dt / 18) {
+      const m = axWmbusMeter(now, ax.origin || (now - 7 * 86400));
+      if (m) axPublish('rtl_433', m, now);
+    }
+  }
+  if (ax.running === 'wmbusmeters') {
+    if (ax.next[0] === undefined) ax.next[0] = now + 2 + r() * 4;
+    if (now >= ax.next[0]) {
+      const m = axWmbusMeter(now, ax.origin || (now - 7 * 86400));
+      if (m) axPublish('wmbusmeters', m, now);
+      ax.next[0] = now + 8 + r() * 6;
+    }
   }
 }
 
@@ -1252,6 +1383,10 @@ function axRun(id, byTimer = false) {
   const spec = FX.addons.status.find((s) => s.id === id);
   if (!spec || spec.kind !== 'external') throw new Error('No such add-on');
   if (ax.running) throw new Error(tr('Another add-on is running - stop it first.'));
+  if (id === 'wmbusmeters') {
+    const meters = (st.config.addons.options && st.config.addons.options.wmbusmeters && st.config.addons.options.wmbusmeters.meters) || [];
+    if (!meters.length) throw new Error(tr('Add at least one meter ID in wM-Bus meters settings first.'));
+  }
   ax.resume = sim.running;
   if (sim.running) stopScanner();
   ax.running = id; ax.since = Date.now() / 1000; ax.next = []; ax.byTimer = byTimer;
@@ -1272,13 +1407,18 @@ function axSchedule() {
   if (ax.running && ax.byTimer && ax.running !== wanted) axStop(true);
 }
 
+const AX_EXT_BIN = { vdl2: '/usr/bin/dumpvdl2', rtl_433: '/usr/bin/rtl_433', wmbusmeters: '/usr/bin/wmbusmeters' };
 function axStatus() {
   const a = st.config.addons;
   return FX.addons.status.map((s) => {
     const ext = s.kind === 'external';
-    return { ...s, summary: tr(s.summary), license: tr(s.license), enabled: a.enabled.includes(s.id), installed: true, program: ext ? `/usr/bin/${s.id === 'vdl2' ? 'dumpvdl2' : 'rtl_433'}` : '',
+    const opts = { ...s.options, ...(a.options[s.id] || {}) };
+    if (s.id === 'wmbusmeters' && Array.isArray(opts.meters)) {
+      opts.meters = opts.meters.map((m) => ({ ...m, key: m.key ? AX_MASK : '', key_set: !!m.key }));
+    }
+    return { ...s, summary: tr(s.summary), license: tr(s.license), enabled: a.enabled.includes(s.id), installed: true, program: ext ? (AX_EXT_BIN[s.id] || `/usr/bin/${s.id}`) : '',
       running: ax.running === s.id, frequencies: AX_FIELD[s.id] ? [...a[AX_FIELD[s.id]]] : [], receiver: a.receivers[s.id] ?? (ext ? 0 : -1),
-      options: { ...s.options, ...(a.options[s.id] || {}) }, path: a.paths[s.id] || '', extra_args: a.extra_args[s.id] || '', install_hint: '', managed: false,
+      options: opts, path: a.paths[s.id] || '', extra_args: a.extra_args[s.id] || '', install_hint: '', managed: false,
       can_install: false, install: null, stats: { slots: 0, events: 0, ...(ax.counts[s.id] || {}) }, error: '' };
   });
 }
@@ -1292,7 +1432,36 @@ function axConfigure(id, patch) {
   if ('frequencies' in patch && AX_FIELD[id]) a[AX_FIELD[id]] = [...new Set(patch.frequencies.map(Math.round).filter((f) => f >= 1e6 && f <= 6e9))].sort((x, y) => x - y);
   if ('options' in patch && spec.options && Object.keys(spec.options).length) {
     const known = Object.keys(spec.options), out = { ...(a.options[id] || {}) };
-    for (const [k, v] of Object.entries(patch.options)) if (known.includes(k)) out[k] = v;
+    const prevMeters = new Map(((out.meters) || []).map((m) => [String(m.id || '').toLowerCase(), m]));
+    for (const [k, v] of Object.entries(patch.options)) {
+      if (!known.includes(k)) continue;
+      if (id === 'wmbusmeters' && k === 'meters' && Array.isArray(v)) {
+        const seen = new Set();
+        const cleaned = [];
+        for (const m of v) {
+          const mid = String(m.id || '').trim().toLowerCase();
+          if (!/^[0-9a-f]{4,16}$/.test(mid)) throw new Error('Meter ID must be 4-16 hex characters.');
+          if (seen.has(mid)) throw new Error(`Duplicate meter ID: ${mid}`);
+          seen.add(mid);
+          const drv = String(m.driver || 'auto').trim() || 'auto';
+          if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/.test(drv)) throw new Error(`Invalid driver: ${drv}`);
+          const prev = prevMeters.get(mid);
+          const rawKey = String(m.key || '').trim();
+          let key = '';
+          if (rawKey === AX_MASK) {
+            if (!prev || !prev.key) throw new Error('Enter the 32-hex AES key (or leave empty).');
+            key = prev.key;
+          } else if (rawKey && rawKey.toUpperCase() !== 'NOKEY') {
+            if (!/^[0-9a-fA-F]{32}$/.test(rawKey)) throw new Error('AES key must be 32 hex characters (or empty).');
+            key = rawKey.toLowerCase();
+          }
+          cleaned.push({ name: String(m.name || '').replace(/^-+/, '').trim() || 'Meter', id: mid, driver: drv, key });
+        }
+        out[k] = cleaned;
+      } else {
+        out[k] = v;
+      }
+    }
     a.options = { ...a.options, [id]: out };
   }
   if ('receiver' in patch) a.receivers = { ...a.receivers, [id]: +patch.receiver };
@@ -1306,42 +1475,165 @@ function axSince(after, addon) {
   return [...ax.ring, ...ax.link].filter((e) => e.id > after && (!addon || e.addon === addon)).sort((a, b) => a.id - b.id).slice(-500);
 }
 
-// -- notifications: rules are checked against the simulated messages, but nothing is ever sent -----------------------------------
-const AX_MASK = '••••••••', AX_SECRETS = ['token', 'password', 'header_value'];
+// -- notifications: rules are checked like the app's (notifier.py) against simulated messages, recordings and transcripts,
+// but nothing ever leaves the browser -----------------------------------------------------------------------------------------
+const AX_MASK = '••••••••', AX_SECRETS = ['token', 'password', 'header_value', 'secret'];
+const AX_SPEECH = 0.5, AX_NOT_HERE = () => tr('Not available in the online demo - download FalconSDR to use it.');
+const axBase = () => self.registration.scope.replace(/\/$/, '');
+const axMhz = (hz) => { const s = (hz / 1e6).toFixed(4); return s.endsWith('0') ? s.slice(0, -1) : s; };
+const axPlace = (hz, name) => (name ? `${name} · ${axMhz(hz)} MHz` : `${axMhz(hz)} MHz`);
+// Rules saved by an older demo: one freq_mhz, and an example's "(set it below)" left in the name (notifier.clean_rule).
+const axRule = (r) => ({ folder: '', speech_only: false, min_duration_s: 0, attach_audio: false, transcript_wait_s: 0, importance: 'normal', delivery: 'now',
+  event: 'receiver_lost', also_back: true, disk_gb: 5, ...r, freqs: Array.isArray(r.freqs) ? r.freqs : r.freq_mhz ? [+r.freq_mhz] : [],
+  name: String(r.name || '').replace(/\s*\([^)]*(?:below|poniżej)\)\s*$/, '') });
+const axOptions = () => ({ quiet: false, quiet_from: '22:00', quiet_to: '07:00', quiet_mode: 'silent', link: 'auto', link_url: '', digest_at: '08:00', ...(st.config.notify.options || {}) });
 const axNotifyMasked = (channels) => channels.map((c) => ({ ...c, settings: Object.fromEntries(Object.entries(c.settings).map(([k, v]) => [k, AX_SECRETS.includes(k) && v ? AX_MASK : v])) }));
-const axNotifyState = () => ({ enabled: st.config.notify.enabled, channels: axNotifyMasked(st.config.notify.channels), rules: st.config.notify.rules, recent: ax.notices.slice(-30) });
+function axFolders() {
+  const out = {};
+  for (const c of st.channels) if (c.folder) (out[c.folder] ||= []).push(c.freq_hz);
+  return out;
+}
+function axCounts() {
+  const day = new Date().toDateString();
+  return Object.fromEntries(Object.entries(ax.ncounts).filter(([, c]) => c.day === day).map(([id, c]) => [id, { matched: c.matched, sent: c.sent }]));
+}
+const axNotifyState = () => ({ enabled: st.config.notify.enabled, channels: axNotifyMasked(st.config.notify.channels), rules: st.config.notify.rules.map(axRule),
+  recent: ax.notices.slice(-30), options: axOptions(), counts: axCounts(), link_auto: { url: axBase(), label: tr('Listen in FalconSDR'), mode: 'server' },
+  folders: Object.keys(axFolders()).sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase())),
+  transcription: !!st.config.transcription.enabled, transcriber_online: !!(st.config.transcription.enabled && st.worker.transcribe) });
 function axNotifySave(body) {
   const n = st.config.notify, old = Object.fromEntries(n.channels.map((c) => [c.id, c]));
   const rnd = () => Math.random().toString(16).slice(2, 10);
   n.channels = (body.channels || []).slice(0, 20).map((c) => ({ ...c, id: c.id || rnd(), settings: Object.fromEntries(Object.entries(c.settings || {}).map(([k, v]) => [k, v === AX_MASK && old[c.id] ? old[c.id].settings[k] : v])) }));
   const ids = new Set(n.channels.map((c) => c.id));
-  n.rules = (body.rules || []).slice(0, 50).map((r) => ({ ...r, id: r.id || rnd(), channels: (r.channels || []).filter((id) => ids.has(id)), cooldown_s: Math.min(86400, Math.max(30, +r.cooldown_s || 300)) }));
+  n.rules = (body.rules || []).slice(0, 50).map((r) => axRule({ ...r, id: r.id || rnd(), channels: (r.channels || []).filter((id) => ids.has(id)), cooldown_s: Math.min(86400, Math.max(30, +r.cooldown_s || 300)) }));
   n.enabled = !!body.enabled;
+  if (body.options && typeof body.options === 'object') n.options = { ...body.options };
   save();
   return axNotifyState();
 }
-function axNotify(e) {
-  const n = st.config.notify;
-  if (!n.enabled) return;
-  const text = [e.summary, e.text, e.registration, e.flight, e.source, e.model, e.label, e.src, e.dst].filter(Boolean).join(' ').toLowerCase();
-  for (const rule of n.rules) {
-    if (!rule.enabled || rule.source !== 'message' || (rule.addons.length && !rule.addons.includes(e.addon))) continue;
+function axFreqOk(rule, hz) {
+  const targets = rule.freqs.map((f) => f * 1e6);
+  if (rule.folder) targets.push(...(axFolders()[rule.folder] || []));
+  else if (!targets.length) return true;
+  return targets.some((f) => Math.abs(hz - f) <= 4200);
+}
+const axWho = (e) => String(e.registration || e.source || e.model || e.name || e.freq_hz || '');
+function axMatches(rule, source, e) {
+  if (rule.source !== source) return false;
+  if (source === 'message' && rule.addons.length && !rule.addons.includes(e.addon)) return false;
+  if (!axFreqOk(rule, e.freq_hz || 0)) return false;
+  if (source === 'message' || source === 'transcript') {
+    const text = source === 'message' ? [e.summary, e.text, e.registration, e.flight, e.source, e.model, e.label, e.src, e.dst].filter(Boolean).join(' ').toLowerCase() : String(e.text || '').toLowerCase();
     const words = (rule.text_any || '').toLowerCase().split(',').map((w) => w.trim()).filter(Boolean);
-    if (words.length && !words.some((w) => text.includes(w))) continue;
-    if (rule.who && !`${e.registration || ''} ${e.flight || ''} ${e.source || ''} ${e.model || ''} #${e.device_id} ${e.src || ''}`.toLowerCase().includes(rule.who.toLowerCase())) continue;
-    if (rule.label && e.label !== rule.label) continue;
-    if (rule.freq_mhz && Math.abs((e.freq_hz || 0) - rule.freq_mhz * 1e6) > 4200) continue;
+    if (words.length && !words.some((w) => text.includes(w))) return false;
+  }
+  if (source === 'message') {
+    if (rule.who && !`${e.registration || ''} ${e.flight || ''} ${e.source || ''} ${e.model || ''} #${e.device_id} ${e.src || ''}`.toLowerCase().includes(rule.who.toLowerCase())) return false;
+    if (rule.label && e.label !== rule.label) return false;
     if (rule.metric) {
       const v = e.kind === 'sensor' ? (e.fields || {})[rule.metric] : undefined;
-      if (typeof v !== 'number' || !(rule.op === '<' ? v < rule.value : v > rule.value)) continue;
+      if (typeof v !== 'number' || !(rule.op === '<' ? v < rule.value : v > rule.value)) return false;
     }
-    const key = `${rule.id}|${e.registration || e.source || e.model || e.freq_hz}`;
+  }
+  if (source === 'recording') {
+    if (rule.min_duration_s && (e.duration || 0) < rule.min_duration_s) return false;
+    if (rule.speech_only && (e.speech || 0) < AX_SPEECH) return false;
+  }
+  return true;
+}
+// A demo recording as the notifier sees it: speech = a recording made of voice clips (the app measures it).
+function axRecEvent(e) {
+  const name = names().get(khz(e)) || '';
+  const spoken = e.transcript && ['ok', 'low_confidence'].includes(e.transcript.status) ? e.transcript.text : '';
+  return { freq_hz: e.f, name, rel: e.id, duration: e.samples / RATE, speech: e.kind === 'clips' && e.parts.length ? 0.9 : 0.1, transcript: spoken, summary: axPlace(e.f, name) };
+}
+function axCount(id, matched, sent) {
+  const day = new Date().toDateString();
+  const c = ax.ncounts[id] && ax.ncounts[id].day === day ? ax.ncounts[id] : (ax.ncounts[id] = { day, matched: 0, sent: 0 });
+  c.matched += matched;
+  c.sent += sent;
+}
+function axQuiet(o) {
+  if (!o.quiet) return false;
+  const d = new Date(), now = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return o.quiet_from <= o.quiet_to ? o.quiet_from <= now && now < o.quiet_to : now >= o.quiet_from || now < o.quiet_to;
+}
+function axDispatch(source, e) {
+  const n = st.config.notify;
+  if (!n.enabled) return;
+  for (const rule of n.rules.map(axRule)) {
+    if (!rule.enabled || !axMatches(rule, source, e)) continue;
+    axCount(rule.id, 1, 0);
+    if (rule.delivery !== 'now') continue;                 // counted for the hourly/daily summary, which the demo does not send
+    const key = `${rule.id}|${axWho(e)}`;
     if ((ax.cool.get(key) || 0) + rule.cooldown_s * 1000 > Date.now()) continue;
     ax.cool.set(key, Date.now());
-    const results = Object.fromEntries(n.channels.filter((c) => rule.channels.includes(c.id) && c.enabled).map((c) => [c.name, `error: ${tr('Not available in the online demo - download FalconSDR to use it.')}`]));
-    ax.notices.push({ id: ++ax.seq, ts: Math.round(Date.now()) / 1000, rule: rule.name, title: rule.name, message: e.summary.slice(0, 200), source: 'message', results });
-    if (ax.notices.length > 100) ax.notices.shift();
+    if (source === 'recording' && rule.transcript_wait_s && !e.transcript && st.config.transcription.enabled && st.worker.transcribe) {
+      ax.waits.push({ rule, e: { ...e }, until: Date.now() + rule.transcript_wait_s * 1000 });
+      continue;
+    }
+    axFire(rule, source, { ...e });
   }
+}
+function axFire(rule, source, e) {
+  let message = String(e.summary || e.text || '').slice(0, 500);
+  if (source === 'recording' && e.duration) message += ` · ${Math.round(e.duration)} s`;
+  if (e.transcript) message += `\n${tr('Transcript')}: ${String(e.transcript).slice(0, 600)}`;
+  else if (source === 'recording' && rule.transcript_wait_s && e.waited) message += `\n${tr('(no transcript in time)')}`;
+  const o = axOptions();
+  const skip = rule.importance !== 'high' && axQuiet(o) && o.quiet_mode === 'skip';
+  const base = o.link === 'off' ? '' : o.link === 'custom' && o.link_url ? o.link_url : axBase();
+  const link = base && base + (source !== 'message' && e.rel ? `/#/recordings?play=${encodeURIComponent(e.rel)}` : source === 'message' ? '/#/messages' : '/#/listen');
+  const results = skip ? {} : Object.fromEntries(st.config.notify.channels.filter((c) => rule.channels.includes(c.id) && c.enabled).map((c) => [c.name, `error: ${AX_NOT_HERE()}`]));
+  ax.notices.push({ id: ++ax.seq, ts: Math.round(Date.now()) / 1000, rule: rule.name, rule_id: rule.id, title: rule.name, message, source, link,
+    audio: !!(rule.attach_audio && source !== 'message'), quiet: skip, results });
+  if (ax.notices.length > 100) ax.notices.shift();
+  if (!skip) axCount(rule.id, 0, 1);
+}
+const axNotify = (e) => axDispatch('message', e);
+function axRecorded(entry) {
+  if (entry.f) axDispatch('recording', axRecEvent(entry));
+}
+// A finished transcription releases the notices waiting for it and is an event of its own for transcript rules.
+function axTranscribed(entry) {
+  const ev = axRecEvent(entry);
+  ax.waits = ax.waits.filter((w) => {
+    if (w.e.rel !== entry.id) return true;
+    axFire(w.rule, 'recording', { ...w.e, transcript: ev.transcript });
+    return false;
+  });
+  if (ev.transcript) axDispatch('transcript', { ...ev, text: ev.transcript, summary: `${ev.summary}: ${ev.transcript.slice(0, 200)}` });
+}
+function axExpireWaits() {
+  const now = Date.now();
+  ax.waits = ax.waits.filter((w) => (w.until > now ? true : (axFire(w.rule, 'recording', { ...w.e, waited: true }), false)));
+}
+// "Try it on the last 24 hours": notifier.preview() over the simulated messages and the demo's recordings.
+function axPreview(raw) {
+  const rule = axRule({ ...raw, enabled: true, addons: raw.addons || [], cooldown_s: Math.min(86400, Math.max(30, +raw.cooldown_s || 300)) });
+  const since = Date.now() / 1000 - 86400;
+  let hist;
+  if (rule.source === 'message') hist = ax.ring.filter((e) => e.ts >= since).map((e) => [e.ts, e]);
+  else if (rule.source === 'recording' || rule.source === 'transcript') {
+    hist = st.library.filter((e) => e.f && e.ts / 1000 >= since).map((e) => [e.ts / 1000, axRecEvent(e)]);
+    if (rule.source === 'transcript') hist = hist.filter(([, e]) => e.transcript).map(([ts, e]) => [ts, { ...e, text: e.transcript, summary: `${e.summary}: ${e.transcript.slice(0, 200)}` }]);
+  } else return { available: false, hours: 24 };
+  hist.sort((a, b) => a[0] - b[0]);
+  let matched = 0, sent = 0;
+  const examples = [], last = new Map(), minute = [];
+  for (const [ts, e] of hist) {
+    if (!axMatches(rule, rule.source, e)) continue;
+    matched += 1;
+    const key = axWho(e);
+    while (minute.length && ts - minute[0] > 60) minute.shift();
+    if (ts - (last.has(key) ? last.get(key) : -1e12) < rule.cooldown_s || minute.length >= 6) continue;
+    last.set(key, ts);
+    minute.push(ts);
+    sent += 1;
+    examples.push({ ts, text: String(e.summary || e.text || '').slice(0, 160), rel: e.rel || '' });
+  }
+  return { available: true, hours: 24, events: hist.length, matched, sent: rule.delivery === 'now' ? sent : 0, examples: examples.slice(-5).reverse() };
 }
 
 // What every receiver does now, for the Schedule page.
@@ -1465,6 +1757,7 @@ const ROUTES = {
   'GET /api/addons/events': (req, q) => ({ events: axSince(+(q.get('since') || 0), q.get('addon') || '') }),
   'GET /api/addons/stats': (req, q) => axSnapshot(+(q.get('days') || 7)),
   'GET /api/addons/protocols': () => ({ protocols: AX_PROTOCOLS }),
+  'GET /api/addons/wmbus-drivers': () => ({ drivers: [{ name: 'auto', type: 'AutoMeter' }, { name: 'apator162', type: 'WaterMeter' }, { name: 'izar', type: 'WaterMeter' }] }),
   'GET /api/addons/metrics': () => ({ metrics: FX.addons.metrics }),
   'POST /api/addons/configure': async (req) => { const b = await body(req); axConfigure(String(b.id || ''), b); return axResponse(); },
   'POST /api/addons/run': async (req) => { axRun(String((await body(req)).id || '')); return axResponse(); },
@@ -1475,6 +1768,7 @@ const ROUTES = {
   'GET /api/notify/recent': (req, q) => ({ items: ax.notices.filter((n) => n.id > +(q.get('since') || 0)) }),
   'POST /api/notify/save': async (req) => axNotifySave(await body(req)),
   'POST /api/notify/test': () => ({ error: tr('Not available in the online demo - download FalconSDR to use it.') }),
+  'POST /api/notify/preview': async (req) => axPreview((await body(req)).rule || {}),
   'GET /api/settings': () => settings(),
   'GET /api/health': () => health(),
   'GET /api/probe': () => probeState(),
@@ -1536,6 +1830,7 @@ const ROUTES = {
   'POST /api/client/connect': notInDemo,
   'GET /api/library': (req, q) => query(q),
   'GET /api/library/ids': (req, q) => select(q).map((e) => e.id),
+  'GET /api/library/item': (req, q) => { const e = st.library.find((x) => x.id === q.get('id')); if (!e) throw new Error('No such recording'); return item(e, names()); },
   'GET /api/library/facets': () => facets(),
   'GET /api/library/stats': (req, q) => stats(q),
   'GET /api/library/storage': () => {
@@ -1631,6 +1926,8 @@ async function handle(req, url) {
     ax.link.length = 0;
     ax.hours.clear();
     ax.notices.length = 0;
+    ax.ncounts = {};
+    ax.waits = [];
     ax.counts = {};
     ax.cool.clear();
     ax.suppressed = false;

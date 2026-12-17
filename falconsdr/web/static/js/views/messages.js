@@ -5,7 +5,7 @@
 import { api, fmtTime, h, icon, mount, select, seg, t } from '../core.js';
 import { S, cfg, on } from '../state.js';
 
-export const NAMES = () => ({ acars: 'ACARS', aprs: 'APRS', tetra: 'TETRA', rtl_433: t('Sensors'), vdl2: 'VDL2' });
+export const NAMES = () => ({ acars: 'ACARS', aprs: 'APRS', tetra: 'TETRA', rtl_433: t('Sensors'), wmbusmeters: 'wM-Bus', vdl2: 'VDL2' });
 const MAX_ROWS = 800;
 const REPEAT_WINDOW_S = 180;
 
@@ -29,15 +29,46 @@ const LEGACY_UNITS = { temperature_C: ['Temperature', '°C'], temperature_F: ['T
 const CATEGORY = () => ({ thermometer: t('Thermometer'), weather: t('Weather station'), tpms: t('Tyre pressure'), energy: t('Power and energy'),
   meter: t('Utility meter'), security: t('Door, motion or alarm'), remote: t('Remote control'), tank: t('Tank level'), soil: t('Soil'),
   air: t('Air quality'), lightning: t('Lightning'), other: t('Device') });
-const readingText = (r) => `${r.value}${r.unit ? ' ' + r.unit : ''}`;
+const readingText = (r) => `${r.value}${r.unit ? ' ' + (r.unit === 'yr' ? t('yr') : r.unit) : ''}`;
 const isPlain = (r) => ['Temperature', 'Humidity'].includes(r.label.split(' ')[0]);
+const fmtSignedDelta = (delta, unit) => {
+  const rounded = Math.round(delta * 10000) / 10000;
+  if (!rounded) return '';
+  const sign = rounded > 0 ? '+' : '';
+  const base = `${sign}${rounded}${unit ? ' ' + unit : ''}`;
+  if (unit === 'm³' && Math.abs(rounded) < 1) return `${base} (${sign}${Math.round(rounded * 1000)} L)`;
+  return base;
+};
+const sensorSig = (e) => `${readingsOf(e).map((r) => `${r.key}=${r.value}`).join('|')}#${(e.status || []).map((s) => `${s.key}=${s.value}`).join('|')}`;
+function collapseHistory(events) {
+  const runs = [];
+  for (const e of events) {
+    const sig = sensorSig(e);
+    const prev = runs[runs.length - 1];
+    if (prev && prev.sig === sig) { prev.last = e; prev.count += 1; }
+    else runs.push({ sig, first: e, last: e, count: 1 });
+  }
+  return runs;
+}
 
 export function readingsOf(e) {
   if (Array.isArray(e.readings)) return e.readings;
   return Object.entries(LEGACY_UNITS).filter(([k]) => (e.fields || {})[k] !== undefined)
     .map(([k, [label, unit]]) => ({ key: k, label, unit, value: e.fields[k] }));
 }
-const statusChip = (x) => h('span.chip', { class: ['alarm', 'tamper', 'leaking', 'water'].includes(x.key) && +x.value ? 'warn' : '' }, `${x.key} ${x.value}`);
+const WARN_STATUS = new Set(['alarm', 'tamper', 'leaking', 'leak', 'water', 'flood', 'smoke', 'fire', 'freeze', 'frost', 'panic', 'sos', 'fault', 'fast_leak', 'burst']);
+const statusText = (x) => {
+  if (x.key === 'meter_type' || x.key === 'manufacturer') return t(String(x.value));
+  if (x.key === 'meter_status' || x.key === 'billing_date' || x.key === 'serial_no') return String(x.value);
+  if (x.key === 'encryption') return x.value === 'encrypted' ? t('Encrypted') : t('Manufacturer format (encrypted)');
+  return `${x.key} ${x.value}`;
+};
+const statusChip = (x) => {
+  let cls = '';
+  if (x.key === 'meter_status') cls = String(x.value).toUpperCase() === 'OK' ? 'good' : 'warn';
+  else if (WARN_STATUS.has(x.key) && +x.value) cls = 'warn';
+  return h('span.chip', { class: cls }, statusText(x));
+};
 const batteryChip = (e) => {
   const v = (e.fields || {}).battery_ok;
   return v === undefined ? null : h('span.chip', { class: v ? 'good' : 'warn' }, v ? t('battery OK') : t('battery low'));
@@ -124,8 +155,8 @@ export function fold(events) {
   for (const e of events) {   // oldest first
     const key = `${e.addon}|${e.summary}`;
     const g = open.get(key);
-    if (g && e.ts - g.last.ts <= REPEAT_WINDOW_S) { g.count += 1; g.last = e; g.times.push(e.ts); continue; }
-    const fresh = { last: e, count: 1, times: [e.ts] };
+    if (g && e.ts - g.last.ts <= REPEAT_WINDOW_S) { g.count += 1; g.last = e; g.times.push(e.ts); g.ids.push(e.id); continue; }
+    const fresh = { last: e, count: 1, times: [e.ts], ids: [e.id] };
     open.set(key, fresh);
     groups.push(fresh);
   }
@@ -221,7 +252,7 @@ export function messagesView(root) {
     freqSel.classList.toggle('hidden', freqs.length < 2);
     const hasVdl2 = rows.some((r) => r.kind === 'vdl2') && (!filter || filter === 'vdl2');
     mount(levelRow, hasVdl2 ? h('div.row', h('span.small.muted', 'VDL2'), levelControl(draw)) : null);
-    foldBox.classList.toggle('hidden', filter === 'rtl_433' || view === 'who');
+    foldBox.classList.toggle('hidden', filter === 'rtl_433' || filter === 'wmbusmeters' || view === 'who');
     const n = rows.filter((e) => e.ts * 1000 <= clearedAt).length;
     mount(hidden, n ? h('p.small.muted', { style: { margin: '8px 0 0' } }, t('{n} earlier messages are hidden.', { n }), ' ',
       h('a', { href: '#', onclick: (ev) => { ev.preventDefault(); clearedAt = 0; setPrefS('msgClearedAt', '0'); draw(); } }, t('Show them'))) : null);
@@ -241,17 +272,44 @@ export function messagesView(root) {
       const readings = readingsOf(e);
       const main = readings.find((r) => r.key === e.primary) || readings[0];
       const rest = readings.filter((r) => r !== main).slice(0, 4);
+      const runs = collapseHistory(d.history);
+      const primaryNum = (ev) => {
+        const r = readingsOf(ev).find((x) => x.key === ev.primary) || readingsOf(ev)[0];
+        return r && typeof r.value === 'number' ? r : null;
+      };
+      const firstMain = primaryNum(d.history[0]);
+      const lastMain = primaryNum(e);
+      const totalDelta = firstMain && lastMain && firstMain.key === lastMain.key ? lastMain.value - firstMain.value : 0;
+      const deltaLabel = totalDelta ? fmtSignedDelta(totalDelta, lastMain.unit) : '';
+      const changes = Math.max(0, runs.length - 1);
       const id = `s${e.model}${e.device_id}${e.channel}`;
       const toggleSensor = () => { if (open.has(id)) open.delete(id); else open.add(id); draw(); };
+      const footer = changes > 0
+        ? t('last {time} · {n} readings · {c} changes', { time: fmtTime(new Date(e.ts * 1000).toISOString()), n: d.count, c: changes })
+        : (d.count >= 5
+          ? t('last {time} · {n} readings · unchanged', { time: fmtTime(new Date(e.ts * 1000).toISOString()), n: d.count })
+          : t('last {time} · {n} readings', { time: fmtTime(new Date(e.ts * 1000).toISOString()), n: d.count }));
+      const shownRuns = runs.slice(-12);
       return h('div.sensor', { tabindex: 0, role: 'button', onclick: toggleSensor,
         onkeydown: (ev) => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); toggleSensor(); } } },
-        h('div.row', h('b', deviceName(e)), h('span.spacer'), batteryChip(e)),
+        h('div.row', h('b', deviceName(e)), h('span.spacer'), deltaLabel ? h('span.chip.accent', deltaLabel) : null, batteryChip(e)),
         h('div.faint.small', CATEGORY()[e.category || 'other'] || ''),
         main ? h('div.big', `${isPlain(main) ? '' : t(main.label) + ' '}${readingText(main)}`) : h('div.row.wrap', { style: { gap: '4px', minHeight: '34px' } }, ...(e.status || []).map(statusChip)),
         h('div.small.muted', rest.map((r) => `${isPlain(r) ? '' : t(r.label) + ' '}${readingText(r)}`).join(' · ')),
         main && (e.status || []).length ? h('div.row.wrap', { style: { gap: '4px' } }, ...e.status.map(statusChip)) : null,
-        h('div.faint.small', t('last {time} · {n} readings', { time: fmtTime(new Date(e.ts * 1000).toISOString()), n: d.count })),
-        open.has(id) ? h('div.sensor-history', { onclick: (ev) => ev.stopPropagation() }, ...d.history.slice(-10).reverse().map((x) => h('div.small.mono', `${fmtTime(new Date(x.ts * 1000).toISOString())}  ${readingsOf(x).map(readingText).join(' · ')} ${(x.status || []).map((y) => `${y.key} ${y.value}`).join(' ')}`))) : null);
+        h('div.faint.small', footer),
+        open.has(id) ? h('div.sensor-history', { onclick: (ev) => ev.stopPropagation() }, ...shownRuns.map((run, idx) => {
+          const prevRun = idx > 0 ? shownRuns[idx - 1] : null;
+          const prevM = prevRun ? primaryNum(prevRun.last) : null;
+          const curM = primaryNum(run.last);
+          const stepDelta = prevM && curM && prevM.key === curM.key ? fmtSignedDelta(curM.value - prevM.value, '') : '';
+          const vals = readingsOf(run.last).map(readingText).join(' · ');
+          const st = (run.last.status || []).map(statusText).join(' · ');
+          const tFirst = fmtTime(new Date(run.first.ts * 1000).toISOString());
+          const tLast = fmtTime(new Date(run.last.ts * 1000).toISOString());
+          const when = run.count > 1 && tFirst !== tLast ? `${tFirst}–${tLast}` : tLast;
+          return h('div.small.mono', `${when}  ${[vals, stepDelta ? `(${stepDelta})` : '', run.count > 1 ? `×${run.count}` : '', st].filter(Boolean).join(' · ')}`);
+        }).reverse()) : null);
     });
     return h('div.sensor-grid', ...cards);
   }
@@ -296,19 +354,29 @@ export function messagesView(root) {
         : h('div.empty', rows.length ? t('Nothing matches the filters.') : t('Nothing decoded yet. Turn an add-on on in Add-ons and scan a band that contains its channels.')));
       return;
     }
-    if (filter === 'rtl_433') { mount(list, sensorCards(base)); return; }
+    if (filter === 'rtl_433' || filter === 'wmbusmeters') { mount(list, sensorCards(base)); return; }
     if (view === 'who') { mount(list, ...whoRows(base)); return; }
-    let groups = fold_ ? fold(base) : base.map((e) => ({ last: e, count: 1, times: [e.ts] }));
+    let groups = fold_ ? fold(base) : base.map((e) => ({ last: e, count: 1, times: [e.ts], ids: [e.id] }));
     if (sort === 'count') groups = [...groups].sort((a, b) => b.count - a.count || b.last.ts - a.last.ts);
     else if (sort === 'new') groups = [...groups].reverse();
     groups = groups.slice(0, MAX_ROWS);
     mount(list, ...groups.map((g) => {
       const e = g.last;
-      const toggleOpen = () => { if (open.has(e.id)) open.delete(e.id); else open.add(e.id); draw(); };
-      const detail = open.has(e.id) ? h('pre.msg-detail', { onclick: (ev) => ev.stopPropagation() },
+      // Folded groups replace g.last with a new event id on each repeat; carry the open state forward so the expanded JSON stays open.
+      const isOpen = g.ids.some((id) => open.has(id));
+      if (isOpen && !open.has(e.id)) {
+        for (const id of g.ids) open.delete(id);
+        open.add(e.id);
+      }
+      const toggleOpen = () => {
+        if (g.ids.some((id) => open.has(id))) { for (const id of g.ids) open.delete(id); }
+        else open.add(e.id);
+        draw();
+      };
+      const detail = isOpen ? h('pre.msg-detail', { onclick: (ev) => ev.stopPropagation() },
         (g.count > 1 ? `${t('Received {n} times:', { n: g.count })} ${g.times.map((x) => fmtTime(new Date(x * 1000).toISOString())).join(', ')}\n\n` : '')
         + JSON.stringify(Object.fromEntries(Object.entries(e).filter(([k]) => !['id', 'summary'].includes(k))), null, 2)) : null;
-      return h('div.msg', { class: open.has(e.id) ? 'open' : '', tabindex: 0, role: 'button', onclick: toggleOpen,
+      return h('div.msg', { class: isOpen ? 'open' : '', tabindex: 0, role: 'button', onclick: toggleOpen,
         onkeydown: (ev) => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); toggleOpen(); } } },
       eventLine(e, g.count, pick), detail);
     }));
@@ -324,7 +392,29 @@ export function messagesView(root) {
     try {
       const r = await api.get(`/api/addons/events?since=${lastId}`);
       if (r.events.length) {
-        rows = rows.concat(r.events).slice(-MAX_ROWS * 3);
+        const all = rows.concat(r.events);
+        if (all.length > MAX_ROWS * 3) {
+          // Keep up to 20 distinct value transitions per sensor (capped overall so passing TPMS IDs can't grow rows unbounded).
+          const tail = all.slice(-MAX_ROWS * 3);
+          const perSensor = new Map();
+          for (const e of all.slice(0, all.length - tail.length)) {
+            if (e.kind !== 'sensor') continue;
+            const k = `${e.addon}|${deviceName(e)}`;
+            const hist = perSensor.get(k) || [];
+            const sig = sensorSig(e);
+            if (hist.length >= 2 && sensorSig(hist[hist.length - 1]) === sig && sensorSig(hist[hist.length - 2]) === sig) {
+              hist[hist.length - 1] = e;
+            } else {
+              hist.push(e);
+              if (hist.length > 20) hist.shift();
+            }
+            perSensor.set(k, hist);
+          }
+          const saved = [...perSensor.values()].flat().sort((a, b) => a.id - b.id).slice(-MAX_ROWS);
+          rows = [...saved, ...tail];
+        } else {
+          rows = all;
+        }
         lastId = r.events[r.events.length - 1].id;
         const sel = window.getSelection();
         if (sel && !sel.isCollapsed && list.contains(sel.anchorNode)) pendingDraw = true;      // a redraw would drop what is being selected/copied

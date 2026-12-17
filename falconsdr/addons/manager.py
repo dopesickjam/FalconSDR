@@ -23,10 +23,14 @@ from .events import EventHub
 from .stats import StatsStore
 from ..sdr_backend import SoapyBackend
 from . import install as installer
-from .external import BIN_DIR, ExternalRunner, find_program, list_rtl433_protocols, parse_rtl_433, parse_vdl2
+from .external import BIN_DIR, ExternalRunner, find_program, list_rtl433_protocols, parse_rtl_433, parse_vdl2, parse_wmbusmeters
+from .rtl433_mux import Rtl433MuxRunner, Vdl2PipeRunner, should_use_mux
+
+_LOCAL_RTLSDR_DRIVERS = ("", "auto", "rtlsdr", "rtlsdr_native")
 
 _BUSY_RETRY_S = 3.0               # pause before starting a program again after "receiver busy"
 CLAIM_TOLERANCE_HZ = 4200          # half the 8.333 kHz airband grid: one grid point per claimed channel
+METER_KEY_MASK = "••••••••"        # AES-128 keys are secrets: stored in config.json, masked towards the browser
 
 
 @dataclass(frozen=True)
@@ -53,6 +57,10 @@ CATALOG: tuple[AddonSpec, ...] = (
     AddonSpec("rtl_433", "rtl_433 sensors", "external",
               "Weather stations, thermometers and other 433/868 MHz sensors, decoded by rtl_433. Needs the receiver for itself while it runs.",
               "rtl_433: GPL-2.0", homepage="https://github.com/merbanan/rtl_433", exe=("rtl_433", "rtl_433.exe")),
+    AddonSpec("wmbusmeters", "wM-Bus meters", "external",
+              "Decodes your own Wireless M-Bus water, heat or gas meters via wmbusmeters (using rtl_433). Needs the receiver for itself while it runs.",
+              "wmbusmeters: GPL-3.0-or-later", homepage="https://github.com/wmbusmeters/wmbusmeters",
+              exe=("wmbusmeters", "wmbusmeters.exe"), experimental=True),
     AddonSpec("vdl2", "VDL2", "external",
               "Reads VDL Mode 2 aircraft data link (136.7-137 MHz) with dumpvdl2. Needs the receiver for itself while it runs.",
               "dumpvdl2: GPL-3.0, libacars: MIT", homepage="https://github.com/szpajder/dumpvdl2",
@@ -67,13 +75,31 @@ SPECS = {s.id: s for s in CATALOG}
 
 # What can be set for an external program. Everything is checked and turned into flags here (never passed through
 # as text), so a typo cannot become a command line. rtl_433: -f/-H/-g/-p/-C; dumpvdl2: --gain/--correction.
-RTL433_BANDS = {"433": [433.92], "868": [868.3], "315": [315.0], "345": [345.0], "915": [915.0], "wmbus": [868.95], "433+868": [433.92, 868.3]}
+RTL433_BANDS = {"433": [433.92], "868": [868.3], "wmbus": [868.95], "315": [315.0], "345": [345.0], "915": [915.0], "433+868": [433.92, 868.3]}
+RTL433_PRESET_BANDS = ("433", "868", "wmbus", "315", "345", "915")
 RTL433_SAMPLE_RATES = ("", "250k", "1000k", "1200k", "2048k")     # "" = rtl_433's own 250k; wM-Bus and some TPMS need more
 OPTION_DEFAULTS: dict[str, dict] = {
-    "rtl_433": {"band": "433", "custom_mhz": "", "hop_s": 30, "gain": "", "ppm": 0, "units": "native", "sample_rate": "",
+    "rtl_433": {"band": "433", "bands": ["433"], "custom_mhz": "", "hop_s": 30, "gain": "", "ppm": 0, "units": "native", "sample_rate": "",
                 "remotes": False, "extra_decoders": []},
+    "wmbusmeters": {"meters": [], "gain": "", "ppm": 0},
     "vdl2": {"gain": "", "ppm": 0},
 }
+
+
+def _bands_from_band(band: str) -> list[str]:
+    if band == "433+868":
+        return ["433", "868"]
+    if band == "custom":
+        return []
+    return [band] if band in RTL433_PRESET_BANDS else ["433"]
+
+
+def _band_from_bands(bands: list[str], custom_mhz: str) -> str:
+    if custom_mhz:
+        return "custom"
+    if bands in (["433", "868"], ["868", "433"]):
+        return "433+868"
+    return bands[0] if len(bands) == 1 else "custom"
 
 
 def _number(value, low: float, high: float, name: str) -> float:
@@ -91,6 +117,16 @@ def _validate_option(key: str, value):
         if value not in (*RTL433_BANDS, "custom"):
             raise ValueError("band: unknown")
         return value
+    if key == "bands":
+        if not isinstance(value, (list, tuple, set)):
+            raise ValueError("bands: must be a list")
+        cleaned: list[str] = []
+        for item in value:
+            if item not in RTL433_PRESET_BANDS:
+                raise ValueError(f"bands: unknown {item!r}")
+            if item not in cleaned:
+                cleaned.append(item)
+        return cleaned
     if key == "custom_mhz":
         # "433.92, 868.3" (a comma and a space) separates; "868,95" (a comma between digits) is a decimal comma.
         tokens = re.split(r"[\s;]+", re.sub(r",\s+", " ", str(value).strip()))
@@ -115,7 +151,50 @@ def _validate_option(key: str, value):
         if not isinstance(value, (list, tuple, set)):
             raise ValueError("decoder: must be a list")
         return sorted({int(_number(v, 1, 999, "decoder")) for v in value})[:80]
+    if key == "meters":
+        if not isinstance(value, (list, tuple)):
+            raise ValueError("meters: must be a list")
+        cleaned_meters: list[dict] = []
+        seen_ids: set[str] = set()
+        for item in value[:32]:
+            if not isinstance(item, dict):
+                raise ValueError("meter: must be an object")
+            meter_id = str(item.get("id", "")).strip()
+            if not re.fullmatch(r"[0-9A-Fa-f]{4,16}", meter_id):
+                raise ValueError("meter id: must be 4-16 hex characters")
+            mid = meter_id.lower()
+            if mid in seen_ids:
+                raise ValueError(f"meter id: duplicate {mid}")
+            seen_ids.add(mid)
+            name = re.sub(r"[\r\n\t]+", " ", str(item.get("name") or "Meter")).strip().lstrip("-").strip()[:40] or "Meter"
+            driver = str(item.get("driver") or "auto").strip() or "auto"
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}", driver):
+                raise ValueError("meter driver: invalid")
+            mkey = str(item.get("key") or "NOKEY").strip() or "NOKEY"
+            if mkey.upper() == "NOKEY":
+                mkey = "NOKEY"
+            elif not re.fullmatch(r"[0-9A-Fa-f]{32}", mkey):
+                raise ValueError("meter key: must be NOKEY or 32 hex characters")
+            else:
+                mkey = mkey.lower()
+            cleaned_meters.append({"name": name, "id": mid, "driver": driver, "key": mkey})
+        return cleaned_meters
     return value
+
+
+def mask_options(addon_id: str, opts: dict) -> dict:
+    """Return a copy of add-on options safe to send to the browser (masks stored wM-Bus AES keys)."""
+    if addon_id != "wmbusmeters" or not isinstance(opts, dict):
+        return dict(opts) if isinstance(opts, dict) else {}
+    out = dict(opts)
+    meters = opts.get("meters")
+    if isinstance(meters, list):
+        out["meters"] = [
+            {**m, "key": METER_KEY_MASK if m.get("key") and str(m.get("key")).upper() != "NOKEY" else "NOKEY",
+             "key_set": bool(m.get("key") and str(m.get("key")).upper() != "NOKEY")}
+            for m in meters if isinstance(m, dict)
+        ]
+    return out
 
 
 def clean_options(addon_id: str, current: dict, patch: dict) -> dict:
@@ -131,10 +210,30 @@ def clean_options(addon_id: str, current: dict, patch: dict) -> dict:
                 out[key] = _validate_option(key, value)
             except (ValueError, TypeError):
                 pass
+        if addon_id == "rtl_433" and "bands" not in current:
+            out["bands"] = _bands_from_band(out["band"]) or ([] if out["custom_mhz"] else ["433"])
     for key, value in patch.items():
         if key not in defaults:
             continue
+        if addon_id == "wmbusmeters" and key == "meters" and isinstance(value, (list, tuple)):
+            # Preserve existing stored AES keys whenever the browser echoes back the masked placeholder.
+            stored_keys = {m["id"].lower(): m["key"] for m in out.get("meters", []) if isinstance(m, dict) and m.get("id")}
+            resolved = []
+            for item in value:
+                if isinstance(item, dict) and str(item.get("key", "")).strip() == METER_KEY_MASK:
+                    mid = str(item.get("id", "")).strip().lower()
+                    if mid in stored_keys:
+                        item = {**item, "key": stored_keys[mid]}
+                resolved.append(item)
+            value = resolved
         out[key] = _validate_option(key, value)
+    if addon_id == "rtl_433":
+        if "band" in patch and "bands" not in patch:
+            out["bands"] = _bands_from_band(out["band"])
+            if out["band"] != "custom" and "custom_mhz" not in patch:
+                out["custom_mhz"] = ""
+        elif "bands" in patch or "custom_mhz" in patch:
+            out["band"] = _band_from_bands(out["bands"], out["custom_mhz"])
     return out
 
 
@@ -147,6 +246,10 @@ def _install_hint(spec: AddonSpec) -> str:
         if installer.can_install("rtl_433"):
             return tr("FalconSDR can download the ready build the author publishes for this system.")
         return tr("Install it from your distribution (for example: sudo apt install rtl-433), or put the program in {folder} or set its path below.").format(folder=BIN_DIR / "rtl_433")
+    if spec.id == "wmbusmeters":
+        if installer.can_install("wmbusmeters"):
+            return tr("FalconSDR can build wmbusmeters for you from the author's source code (a couple of minutes). Once installed, your meters are also decoded automatically inside rtl_433.")
+        return tr("wmbusmeters has no ready Windows build: install it in Linux or put the program in {folder} or set its path below.").format(folder=BIN_DIR / "wmbusmeters")
     if spec.id == "vdl2":
         if installer.can_install("vdl2"):
             return tr("FalconSDR can build dumpvdl2 for you from the author's source code (a few minutes).")
@@ -226,6 +329,58 @@ class AddonManager:
         with self._lock:
             return next((r["since"] for r in self._runs.values()), 0.0)
 
+    def live_tuning(self, addon_id: str = "") -> dict | None:
+        """Live frequency info for a running external add-on (for the Listen page readout)."""
+        with self._lock:
+            aid = addon_id or next(iter(self._runs), "")
+            run = self._runs.get(aid) if aid else None
+            runner = run["runner"] if run else None
+            since = run["since"] if run else 0.0
+        if not aid or run is None:
+            return None
+        if runner is not None and hasattr(runner, "live_tuning"):
+            info = runner.live_tuning()
+            return {"addon": aid, **info}
+        cfg = self._config.addons
+        if aid == "rtl_433":
+            freqs_hz = list(run.get("freqs_hz") or ())
+            hop_s = max(1, int(run.get("hop_s") or 1))
+            if not freqs_hz:
+                opts = clean_options("rtl_433", cfg.options.get("rtl_433", {}), {})
+                freqs_hz = [int(round(f * 1_000_000)) for f in self._rtl433_freqs(opts)]
+                hop_s = max(1, int(opts["hop_s"]))
+            active = freqs_hz[:1]
+            idx = 0
+            if len(freqs_hz) > 1:
+                # Prefer the exact frequency rtl_433 itself logged ("Tuned to 433.920MHz."), else estimate from hop_s.
+                tuned = None
+                if runner is not None:
+                    for line in reversed(runner.stderr_lines()):
+                        m = re.search(r"Tuned to\s+([0-9.]+)\s*(MHz|kHz|Hz)", line, re.I)
+                        if m:
+                            val = float(m.group(1))
+                            unit = m.group(2).lower()
+                            tuned = int(round(val * (1_000_000 if unit == "mhz" else 1_000 if unit == "khz" else 1)))
+                            break
+                if tuned is not None:
+                    idx = min(range(len(freqs_hz)), key=lambda i: abs(freqs_hz[i] - tuned))
+                else:
+                    idx = int(max(0.0, time.time() - since) // hop_s) % len(freqs_hz)
+                active = [freqs_hz[idx]]
+            rem = max(0, int(round(hop_s - (max(0.0, time.time() - since) % hop_s)))) if len(freqs_hz) > 1 else 0
+            return {"addon": aid, "active_freqs_hz": active, "all_freqs_hz": freqs_hz,
+                    "center_hz": active[0] if active else 0, "window_index": idx, "window_count": len(freqs_hz),
+                    "hop_s": hop_s, "next_hop_in_s": rem}
+        if aid == "wmbusmeters":
+            return {"addon": aid, "active_freqs_hz": [868_950_000], "all_freqs_hz": [868_950_000],
+                    "center_hz": 868_950_000, "window_index": 0, "window_count": 1, "hop_s": 0, "next_hop_in_s": 0}
+        if aid == "vdl2":
+            freqs_hz = [int(f) for f in cfg.vdl2_frequencies_hz]
+            return {"addon": aid, "active_freqs_hz": freqs_hz, "all_freqs_hz": freqs_hz,
+                    "center_hz": (min(freqs_hz) + max(freqs_hz)) // 2 if freqs_hz else 0,
+                    "window_index": 0, "window_count": 1 if freqs_hz else 0, "hop_s": 0}
+        return None
+
     def can_run(self, addon_id: str) -> bool:
         """Could the schedule start this add-on? (An installed external program that did not just fail.)"""
         spec = SPECS.get(addon_id)
@@ -259,7 +414,7 @@ class AddonManager:
                 "running": spec.id in self.running_ids,
                 "frequencies": list(getattr(cfg, spec.frequencies)) if spec.frequencies else [],
                 "receiver": self.receiver(spec.id, 0 if spec.kind == "external" else -1),
-                "options": clean_options(spec.id, cfg.options.get(spec.id, {}), {}) if spec.id in OPTION_DEFAULTS else {},
+                "options": mask_options(spec.id, clean_options(spec.id, cfg.options.get(spec.id, {}), {})) if spec.id in OPTION_DEFAULTS else {},
                 "path": str(cfg.paths.get(spec.id, "")), "extra_args": str(cfg.extra_args.get(spec.id, "")),
                 "install_hint": _install_hint(spec) if spec.exe and program is None else "",
                 "managed": bool(program) and Path(program).is_relative_to(BIN_DIR),
@@ -337,6 +492,8 @@ class AddonManager:
     # -- an external program holding the dongle -----------------------------------------------------
     def _device_args(self, addon_id: str, device: dict) -> list[str]:
         driver = str(device.get("driver", "auto"))
+        if driver == "simulated":
+            raise RuntimeError(tr("{name} needs a real SDR receiver.").format(name=SPECS[addon_id].name))
         if driver not in ("auto", "rtlsdr", "rtlsdr_native"):
             raise RuntimeError(tr("{name} works with RTL-SDR receivers only.").format(name=SPECS[addon_id].name))
         args = {k.strip(): v.strip() for k, v in (kv.split("=", 1) for kv in str(device.get("device_args", "")).split(",") if "=" in kv)}
@@ -344,6 +501,33 @@ class AddonManager:
         if addon_id == "vdl2":
             return ["--rtlsdr", ident or "0"]
         return ["-d", (":" + ident) if args.get("serial") else ident] if ident else []
+
+    def _rtl433_freqs(self, opts: dict) -> list[float]:
+        freqs: list[float] = []
+        for b in opts["bands"]:
+            for f in RTL433_BANDS.get(b, ()):
+                if f not in freqs:
+                    freqs.append(f)
+        for v in opts["custom_mhz"].split():
+            f = float(v)
+            if f not in freqs:
+                freqs.append(f)
+        return freqs or list(RTL433_BANDS["433"])
+
+    def _rtl433_decoders(self, program: str, opts: dict) -> list[str]:
+        if not opts["extra_decoders"]:   # -R means "only these", so the default set is named too (from the program itself)
+            return []
+        known = list_rtl433_protocols(program)
+        if not known:
+            return []
+        ids = sorted({p["id"] for p in known if p["default"]} | set(opts["extra_decoders"]))
+        return [x for n in ids for x in ("-R", str(n))]
+
+    @staticmethod
+    def _rtl433_autolevel(extra: list[str]) -> list[str]:
+        # Auto-adjust the pulse detector floor to the real noise floor (-Y autolevel needs -Y magest so it doesn't stall);
+        # skipped if the user passed any -Y flag (either "-Y classic" or "-Yclassic") in extra_args.
+        return [] if any(a.startswith("-Y") for a in extra) else ["-Y", "autolevel", "-Y", "magest"]
 
     def _argv(self, addon_id: str, program: str, device: dict):
         cfg = self._config.addons
@@ -354,24 +538,107 @@ class AddonManager:
         if addon_id == "vdl2":
             return [program, "--output", "decoded:json:file:path=-", *self._device_args(addon_id, device), *gain, *ppm, *extra,
                     *[str(int(f)) for f in cfg.vdl2_frequencies_hz]], parse_vdl2
-        if opts["band"] == "custom":
-            freqs = [float(v) for v in opts["custom_mhz"].split()] or RTL433_BANDS["433"]
-        else:
-            freqs = RTL433_BANDS[opts["band"]]
+        if addon_id == "wmbusmeters":
+            meters = opts["meters"]
+            if not meters:
+                raise RuntimeError(tr("Add at least one meter ID in wM-Bus meters settings first."))
+            rtl433 = self.program("rtl_433")
+            if rtl433 is None:
+                raise RuntimeError(tr("wM-Bus meters needs rtl_433 installed to read from the RTL-SDR receiver."))
+            inner = shlex.join([rtl433, "-F", "csv", "-f", "868.95M", "-s", "1200k", "-R", "104",
+                                *self._device_args("rtl_433", device), *gain, *ppm, "-Y", "autolevel", "-Y", "magest"])
+            meter_args = [arg for m in meters for arg in (m["name"], m["driver"], m["id"], m["key"] or "NOKEY")]
+            return ([program, "--format=json", "--silent", "--nodeviceexit", f"rtl433:CMD({inner})", *extra, *meter_args],
+                    parse_wmbusmeters)
+        freqs = self._rtl433_freqs(opts)
         band = [x for f in freqs for x in ("-f", f"{f:g}M")] + (["-H", str(int(opts["hop_s"]))] if len(freqs) > 1 else [])
         units = [] if opts["units"] == "native" else ["-C", opts["units"]]
-        rate = opts["sample_rate"] or ("1200k" if opts["band"] == "wmbus" else "")        # wireless M-Bus needs a wide capture
+        needs_wide = "wmbus" in opts["bands"] or any(abs(f - 868.95) < 0.05 for f in freqs)
+        rate = opts["sample_rate"] or ("1200k" if needs_wide else "")        # wireless M-Bus needs a wide capture
         sample = ["-s", rate] if rate else []
-        decoders: list[str] = []
-        if opts["extra_decoders"]:       # -R means "only these", so the default set is named too (from the program itself)
-            known = list_rtl433_protocols(program)
-            if known:
-                ids = sorted({p["id"] for p in known if p["default"]} | set(opts["extra_decoders"]))
-                decoders = [x for n in ids for x in ("-R", str(n))]
+        decoders = self._rtl433_decoders(program, opts)
         allow = bool(opts["remotes"])
+        autolevel = self._rtl433_autolevel(extra)
         # "-F log" as well: without it rtl_433 says nothing about why it failed
-        return ([program, "-F", "json", "-F", "log", *self._device_args(addon_id, device), *band, *sample, *gain, *ppm, *units, *decoders, *extra],
-                lambda line: parse_rtl_433(line, allow))
+        return ([program, "-F", "json", "-F", "log", *self._device_args(addon_id, device), *band, *sample, *gain, *ppm, *units, *autolevel, *decoders, *extra],
+                self._rtl433_parser(allow))
+
+    def _rtl433_parser(self, allow: bool):
+        cfg = self._config.addons
+        wmbus_prog = self.program("wmbusmeters")
+        cache: list = [None, None]  # [raw_options_obj, cleaned_meters] - avoids re-running regex validation on every packet
+
+        def _parse(line: str):
+            meters = None
+            if wmbus_prog:
+                raw = cfg.options.get("wmbusmeters")
+                if raw is not cache[0]:
+                    cache[0] = raw
+                    cache[1] = clean_options("wmbusmeters", raw or {}, {})["meters"]
+                meters = cache[1]
+            return parse_rtl_433(line, allow, wmbus_program=wmbus_prog, wmbus_meters=meters)
+
+        return _parse
+
+    def _runner_spec(self, addon_id: str, program: str, device: dict):
+        """Return (argv_or_factory, parse).
+
+        Local RTL-SDR receivers run rtl_433/wmbusmeters/dumpvdl2 directly (except multi-channel rtl_433
+        which shares one capture window via Rtl433MuxRunner). Every other receiver (HackRF, Airspy,
+        SDRplay, BladeRF, HydraSDR, PlutoSDR, rtl_tcp, SpyServer, SoapySDR) streams IQ from FalconSDR's
+        own backend over stdin so all external add-ons work on any supported SDR with zero extra drivers.
+        """
+        cfg = self._config.addons
+        driver = str(device.get("driver", "auto"))
+        if driver == "simulated":
+            return self._argv(addon_id, program, device)
+        local_rtl = driver in _LOCAL_RTLSDR_DRIVERS
+        if addon_id == "rtl_433":
+            opts = clean_options("rtl_433", cfg.options.get("rtl_433", {}), {})
+            freqs = self._rtl433_freqs(opts)
+            if should_use_mux(freqs) or not local_rtl:
+                extra = shlex.split(str(cfg.extra_args.get("rtl_433", "")), posix=os.name != "nt")
+                units = [] if opts["units"] == "native" else ["-C", opts["units"]]
+                decoders = self._rtl433_decoders(program, opts)
+                allow = bool(opts["remotes"])
+                autolevel = self._rtl433_autolevel(extra)
+                child_flags = [*units, *autolevel, *decoders, *extra]
+                factory = lambda on_line, on_exit: Rtl433MuxRunner(  # noqa: E731
+                    program, device, freqs, hop_s=int(opts["hop_s"]), gain=opts["gain"],
+                    ppm=int(opts["ppm"]), explicit_rate=opts["sample_rate"],
+                    child_flags=child_flags, on_line=on_line, on_exit=on_exit,
+                )
+                return factory, self._rtl433_parser(allow)
+        elif addon_id == "wmbusmeters" and not local_rtl:
+            opts = clean_options("wmbusmeters", cfg.options.get("wmbusmeters", {}), {})
+            meters = opts["meters"]
+            if not meters:
+                raise RuntimeError(tr("Add at least one meter ID in wM-Bus meters settings first."))
+            rtl433 = self.program("rtl_433")
+            if rtl433 is None:
+                raise RuntimeError(tr("wM-Bus meters needs rtl_433 installed to read from the RTL-SDR receiver."))
+            extra = shlex.split(str(cfg.extra_args.get("rtl_433", "")), posix=os.name != "nt")
+            child_flags = ["-R", "104", *self._rtl433_autolevel(extra)]
+            factory = lambda on_line, on_exit: Rtl433MuxRunner(  # noqa: E731
+                rtl433, device, [868.95], hop_s=30, gain=opts["gain"],
+                ppm=int(opts["ppm"]), explicit_rate="1200k",
+                child_flags=child_flags, on_line=on_line, on_exit=on_exit,
+            )
+            base_parse = self._rtl433_parser(False)
+            def _only_wmbus(line: str):
+                res = base_parse(line)
+                return res if (res is not None and res[0].get("decoder") == "wmbusmeters") else None
+            return factory, _only_wmbus
+        elif addon_id == "vdl2" and not local_rtl:
+            opts = clean_options("vdl2", cfg.options.get("vdl2", {}), {})
+            extra = shlex.split(str(cfg.extra_args.get("vdl2", "")), posix=os.name != "nt")
+            freqs_hz = [int(f) for f in cfg.vdl2_frequencies_hz]
+            factory = lambda on_line, on_exit: Vdl2PipeRunner(  # noqa: E731
+                program, device, freqs_hz, gain=opts["gain"], ppm=int(opts["ppm"]),
+                extra_args=extra, on_line=on_line, on_exit=on_exit,
+            )
+            return factory, parse_vdl2
+        return self._argv(addon_id, program, device)
 
     def start_external(self, addon_id: str, device: dict) -> None:
         spec = SPECS.get(addon_id)
@@ -380,12 +647,16 @@ class AddonManager:
         program = self.program(addon_id)
         if program is None:
             raise RuntimeError(tr("{name} is not installed.").format(name=spec.name))
-        argv, parse = self._argv(addon_id, program, device)
+        argv, parse = self._runner_spec(addon_id, program, device)
+        run_meta: dict = {}
+        if addon_id == "rtl_433" and not callable(argv):
+            opts = clean_options("rtl_433", self._config.addons.options.get("rtl_433", {}), {})
+            run_meta = {"freqs_hz": [int(round(f * 1_000_000)) for f in self._rtl433_freqs(opts)], "hop_s": max(1, int(opts["hop_s"]))}
         with self._lock:
             if addon_id in self._runs:
                 raise RuntimeError(tr("{name} is already running.").format(name=spec.name))
             self.last_error = ""
-            self._runs[addon_id] = {"runner": None, "since": time.time(), "cancelled": False, "timer": None}
+            self._runs[addon_id] = {"runner": None, "since": time.time(), "cancelled": False, "timer": None, **run_meta}
         # The dongle that the scanner just closed is not free for a moment (usb_claim_interface -6): the same
         # cooldown the backends keep between a close and the next open.
         SoapyBackend._wait_for_reopen_cooldown()
@@ -402,10 +673,17 @@ class AddonManager:
         spec = SPECS[addon_id]
         started = time.monotonic()
 
-        def on_line(line: str) -> None:
+        def on_line(line: str, freq_hz: int = 0) -> None:
             parsed = parse(line)
             if parsed is not None:
                 event, summary = parsed
+                if "freq_hz" not in event:
+                    if freq_hz:
+                        event = {**event, "freq_hz": int(freq_hz)}
+                    else:
+                        lt = self.live_tuning(addon_id)
+                        if lt and len(lt.get("active_freqs_hz") or ()) == 1:
+                            event = {**event, "freq_hz": int(lt["active_freqs_hz"][0])}
                 self.hub.publish(addon_id, event, summary)
                 self._stats[addon_id]["events"] += 1
 
@@ -443,7 +721,7 @@ class AddonManager:
                 self.on_failed(addon_id, f"{spec.name} stopped by itself (exit {code})")
             self._on_stopped(addon_id)
 
-        runner = ExternalRunner(argv, on_line, on_exit)
+        runner = argv(on_line, on_exit) if callable(argv) else ExternalRunner(argv, on_line, on_exit)
         with self._lock:
             run = self._runs.get(addon_id)
             if run is None or run["cancelled"]:

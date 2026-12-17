@@ -2,10 +2,10 @@
 import { carrierHz, fmtChannel, fmtMHz, formDialog, h, icon, mount, select, slider, t, toggle } from '../core.js';
 import { S, cfg } from '../state.js';
 
-export const MODULATIONS = ['AM', 'NFM', 'WFM', 'SSB', 'DMR', 'YSF', 'TETRA'];
+export const MODULATIONS = ['AM', 'NFM', 'FM', 'WFM', 'SSB', 'DMR', 'YSF', 'TETRA'];
 const DIGITAL = ['DMR', 'YSF'];
 export const isDigitalMod = (m) => ['DMR', 'YSF', 'TETRA'].includes(m);
-export const modLabel = (m) => (m === 'YSF' ? 'C4FM (YSF)' : m === 'TETRA' ? t('TETRA (experimental)') : m);
+export const modLabel = (m) => (m === 'YSF' ? 'C4FM (YSF)' : m === 'FM' ? t('FM (wide)') : m === 'TETRA' ? t('TETRA (experimental)') : m);
 
 // Digital voice is an optional add-on (Settings → Digital voice): until it is
 // installed DMR/C4FM show greyed out, and picking one leads there instead.
@@ -40,7 +40,7 @@ export function knownAntennas() {
   return live.length ? live : saved;
 }
 
-const NON_SOAPY = new Set(['', 'auto', 'rtlsdr_native', 'rtl_tcp', 'simulated', 'hackrf_native', 'airspy_native']);
+const NON_SOAPY = new Set(['', 'auto', 'rtlsdr_native', 'rtl_tcp', 'spyserver', 'simulated', 'hackrf_native', 'airspy_native', 'airspyhf_native', 'hydrasdr_native', 'bladerf_native', 'plutosdr_native']);
 export const supportsAntennaSwitch = (driver) => knownAntennas().length > 1 || (!!driver && !NON_SOAPY.has(driver));
 
 // The id is made here, not by the server: a schedule entry refers to the band right away.

@@ -1554,16 +1554,15 @@ class DigitalVoiceTest(unittest.TestCase):
         r = StreamResampler(fs, to)
         self.assertIsNotNone(r._pre)                                          # 192:1 gets the pre-stage...
         self.assertIsNone(StreamResampler(250_000, 48_000)._pre)               # ...a small ratio does not
-        reps = 5
-        started = time.perf_counter()
-        for _ in range(reps):
-            StreamResampler(fs, to, predecimate=False).process(x)
-        slow = time.perf_counter() - started
-        started = time.perf_counter()
-        for _ in range(reps):
-            StreamResampler(fs, to).process(x)
-        fast = time.perf_counter() - started
-        self.assertLess(fast, slow / 1.8)                                      # measured 3.6x; slow CI runners get slack
+        def best_of(predecimate: bool) -> float:
+            times = []
+            for _ in range(5):
+                t0 = time.perf_counter()
+                StreamResampler(fs, to, predecimate=predecimate).process(x)
+                times.append(time.perf_counter() - t0)
+            return min(times)
+        slow, fast = best_of(False), best_of(True)
+        self.assertLess(fast, slow / 1.8)                                      # measured 3.6x; min-of-5 avoids VM jitter on CI
 
     @staticmethod
     def _fsk4_iq(seconds, offset_hz, neighbour_db=None, fs=2_400_000):
@@ -3329,6 +3328,137 @@ class AuditRegressionsTest(unittest.TestCase):
         self.assertEqual(len(peaks), 100)
         self.assertGreater(float(peaks[-1]), 0.5)
 
+    def test_sub_khz_recording_frequency_precision(self) -> None:
+        """Issue #21: 12.5/6.25 kHz channels (e.g. 140.2375 MHz) must not round to whole kHz."""
+        import numpy as np
+        from falconsdr.config import AppConfig, RecordingConfig
+        from falconsdr.playback.index import Library
+        from falconsdr.playback.organizer import format_freq_tag, parse_filename
+        from falconsdr.recorder import Recorder
+
+        self.assertEqual(format_freq_tag(121_500_000), "121500")
+        self.assertEqual(format_freq_tag(140_237_500), "140237.5")
+        self.assertEqual(format_freq_tag(446_006_250), "446006.25")
+        self.assertEqual(format_freq_tag(0), "session")
+
+        out_dir = Path(tempfile.mkdtemp(dir=Path.home()))
+        cfg = AppConfig(recording=RecordingConfig(enabled=True, output_dir=str(out_dir)))
+        rec = Recorder(cfg.recording, audio_rate=12500)
+        rec.start_session()
+        tone = (np.sin(np.linspace(0, 20 * np.pi, 1000)) * 0.5).astype(np.float32)
+
+        saved = []
+        for hz in (140_237_500, 140_238_000, 446_006_250):
+            rec.begin_transmission(hz)
+            rec.write_audio(tone, real=True)
+            p = rec.end_transmission()
+            self.assertIsNotNone(p)
+            saved.append(p)
+        self.assertTrue(saved[0].name.endswith("_140237.5.wav"))
+        self.assertTrue(saved[1].name.endswith("_140238.wav"))
+        self.assertTrue(saved[2].name.endswith("_446006.25.wav"))
+        self.assertEqual(parse_filename(saved[0].name).freq_hz, 140_237_500)
+        self.assertEqual(parse_filename(saved[1].name).freq_hz, 140_238_000)
+        self.assertEqual(parse_filename(saved[2].name).freq_hz, 446_006_250)
+
+        # Manual session rename preserves sub-kHz precision too.
+        sess = out_dir / "2026-12-12" / "2026-12-12_12-00-00-000001_session.wav"
+        sess.parent.mkdir(parents=True, exist_ok=True)
+        sess.write_bytes(saved[0].read_bytes())
+        renamed = Recorder.rename_session_file_with_frequency(sess, 140_237_500)
+        self.assertIsNotNone(renamed)
+        self.assertTrue(renamed.name.endswith("_140237.5.wav"))
+
+        # Library keeps 140.2375 MHz and 140.2380 MHz separate in facets, query, stats, and channel names.
+        from falconsdr.playback.organizer import lookup_freq_name
+        names = {140_237_500: "Fire", 140_238_000: "EMS", 140238: "Fire", 130875: "Tower"}
+        self.assertEqual(lookup_freq_name(names, 140_237_500), "Fire")
+        self.assertEqual(lookup_freq_name(names, 140_238_000), "EMS")
+        self.assertEqual(lookup_freq_name(names, 130_875_000), "Tower")
+        lib = Library(cfg, lambda: set(), lambda: names)
+        try:
+            lib.rescan()
+            facets = lib.facets()["frequencies"]
+            by_hz = {f["freq_hz"]: f for f in facets}
+            self.assertEqual(set(by_hz), {140_237_500, 140_238_000, 446_006_250})
+            self.assertEqual(by_hz[140_237_500]["key"], "freq:140237.5")
+            self.assertEqual(by_hz[140_237_500]["name"], "Fire")
+            self.assertEqual(by_hz[140_238_000]["name"], "EMS")
+            self.assertEqual(by_hz[140_237_500]["count"], 2)
+            self.assertEqual(by_hz[140_238_000]["count"], 1)
+            q = lib.query(sel=("freq:140237.5",))
+            self.assertEqual(q["total"], 2)
+            self.assertTrue(all(it["freq_hz"] == 140_237_500 and it["name"] == "Fire" for it in q["items"]))
+            st = lib.stats()
+            self.assertEqual(st["summary"]["busiest_hz"], 140_237_500)
+            self.assertEqual({f["freq_hz"] for f in st["frequencies"]}, {140_237_500, 140_238_000, 446_006_250})
+        finally:
+            lib.stop()
+
+    def test_librtlsdr_loader_prefers_v4l_and_never_regresses_to_pre_v4(self) -> None:
+        """Issue #20: prefer V4L-capable /usr/local or system librtlsdr over pyrtlsdrlib, without
+        regressing to an old distro 0.6.0 that lacks even Blog V4."""
+        from falconsdr.sdr_backend import _librtlsdr_tier, _select_librtlsdr
+
+        tmp = Path(tempfile.mkdtemp(dir=Path.home()))
+        old_sys = tmp / "sys_0_6.so"
+        pyrtl_v4 = tmp / "pyrtlsdrlib_0_9.so"
+        local_v4l = tmp / "local_2_0_3.so"
+        old_sys.write_bytes(b"\x7fELF Found Rafael Micro R828D tuner")
+        pyrtl_v4.write_bytes(b"\x7fELF RTLSDRBlog\x00Blog V4\x00RTL-SDR Blog V4 Detected")
+        local_v4l.write_bytes(b"\x7fELF RTLSDRBlog\x00Blog V4\x00Blog V4L\x00RTL-SDR Blog V4 Lite Detected")
+
+        self.assertEqual(_librtlsdr_tier(old_sys), 0)
+        self.assertEqual(_librtlsdr_tier(pyrtl_v4), 1)
+        self.assertEqual(_librtlsdr_tier(local_v4l), 2)
+
+        # Old Debian/Ubuntu 0.6.0 in system paths must NOT beat pyrtlsdrlib's Blog V4 build.
+        dll, picked = _select_librtlsdr([(1, old_sys), (2, pyrtl_v4)], loader=lambda p: ("DLL", p))
+        self.assertEqual(picked, str(pyrtl_v4))
+
+        # User-built /usr/local/lib 2.0.3 (V4L) MUST beat pyrtlsdrlib's March-2024 V4-only build.
+        dll, picked = _select_librtlsdr([(2, pyrtl_v4), (0, local_v4l)], loader=lambda p: ("DLL", p))
+        self.assertEqual(picked, str(local_v4l))
+
+        # Explicit FALCONSDR_LIBRTLSDR override always wins and never silently falls back on error.
+        dll, picked = _select_librtlsdr([(0, local_v4l), (2, pyrtl_v4)], env_override=str(old_sys), loader=lambda p: ("DLL", p))
+        self.assertEqual(picked, str(old_sys))
+        def _fail_bad(p):
+            raise OSError(f"cannot load {p}")
+        with self.assertRaises(OSError):
+            _select_librtlsdr([(0, local_v4l)], env_override="/nonexistent/librtlsdr.so.2", loader=_fail_bad)
+
+        # Discovery includes osmocom 2.0.x SONAME (librtlsdr.so.2) on Linux.
+        import sys
+        if sys.platform.startswith("linux"):
+            from unittest import mock
+            from falconsdr.sdr_backend import _discover_librtlsdr_candidates, _rtlsdr_lib_names
+            self.assertIn("librtlsdr.so.2", _rtlsdr_lib_names())
+            so2 = tmp / "librtlsdr.so.2"
+            so2.write_bytes(b"\x7fELF Blog V4L")
+            with mock.patch.dict(os.environ, {"LD_LIBRARY_PATH": str(tmp)}):
+                found_paths = {os.path.realpath(str(p)) for _prio, p in _discover_librtlsdr_candidates(None)}
+            self.assertIn(os.path.realpath(str(so2)), found_paths)
+
+        # Same tier (both V4): system/local wins over pyrtlsdrlib.
+        sys_v4 = tmp / "sys_2_0_1.so"
+        sys_v4.write_bytes(b"\x7fELF RTLSDRBlog\x00Blog V4\x00")
+        dll, picked = _select_librtlsdr([(2, pyrtl_v4), (1, sys_v4)], loader=lambda p: ("DLL", p))
+        self.assertEqual(picked, str(sys_v4))
+
+        # _CompatRtlSdrDll stubs optional dithering/gpio symbols, but does NOT fake bandwidth symbols
+        # (so pyrtlsdr falls back cleanly to real rtlsdr_set_tuner_bandwidth on osmocom 2.0.x).
+        from falconsdr.sdr_backend import _CompatRtlSdrDll
+        class _MinimalDll:
+            rtlsdr_open = staticmethod(lambda: 42)
+        compat = _CompatRtlSdrDll(_MinimalDll())
+        self.assertEqual(compat.rtlsdr_open(), 42)
+        self.assertEqual(compat.rtlsdr_set_dithering(None, 1), 0)
+        with self.assertRaises(AttributeError):
+            _ = compat.rtlsdr_set_and_get_tuner_bandwidth
+        with self.assertRaises(AttributeError):
+            _ = compat.nonexistent_symbol
+
     def test_delete_models_rejects_traversal_and_empty_candidate_languages(self) -> None:
         from unittest import mock
         from falconsdr.playback import transcription_engine as te
@@ -3685,6 +3815,427 @@ class QualityScoreTest(_LibCase):
         before = [r.quality for r in recs]
         self.lib._analyze_some(budget_s=30)                 # current results are left alone
         self.assertEqual([r.quality for r in recs], before)
+
+
+class WideFmTest(unittest.TestCase):
+    """FM (wide): discriminated at 25 kS/s behind a 16 kHz channel filter, so +/-5 kHz deviation (amateur, GMRS,
+    marine) is not cut by NFM's 12.5 kS/s decimation; narrowband signals come out the same as NFM."""
+    FS, BLK, AUDIO = 600_000, 18_000, 12500
+
+    def _demod(self, mod, dev, secs=2.0, tone=1000.0, offset=5000.0, interferer=None):
+        import numpy as np
+        from falconsdr.dsp import Demodulator
+        rng = np.random.default_rng(1)
+        n = int(self.FS * secs) // self.BLK * self.BLK
+        t = np.arange(n) / self.FS
+        iq = 0.3 * np.exp(1j * (2 * np.pi * offset * t + (dev / tone) * np.sin(2 * np.pi * tone * t)))
+        if interferer is not None:                          # (offset from the wanted carrier in Hz, amplitude)
+            df, amp = interferer
+            iq = iq + amp * np.exp(1j * (2 * np.pi * (offset + df) * t + (2500 / 700.0) * np.sin(2 * np.pi * 700.0 * t)))
+        iq = (iq + 0.002 * (rng.standard_normal(n) + 1j * rng.standard_normal(n))).astype(np.complex64)
+        d = Demodulator(self.FS, self.AUDIO)
+        out = np.concatenate([d.demod(iq[i:i + self.BLK], mod, offset) for i in range(0, n, self.BLK)])
+        return out[self.AUDIO // 2:]                        # skip the AGC settling
+
+    @staticmethod
+    def _thd(audio, tone=1000.0, rate=12500):
+        import numpy as np
+        spec = np.abs(np.fft.rfft(audio * np.hanning(audio.size))) ** 2
+        f = np.fft.rfftfreq(audio.size, 1 / rate)
+        band = lambda c: spec[np.abs(f - c) < 25].sum()
+        return float(100 * np.sqrt(sum(band(k * tone) for k in range(2, 6)) / band(tone)))
+
+    def test_wide_deviation_is_not_distorted(self) -> None:
+        from falconsdr.models import Modulation
+        nfm, fm = self._thd(self._demod(Modulation.NFM, 5000)), self._thd(self._demod(Modulation.FM, 5000))
+        self.assertLess(fm, 1.0, (nfm, fm))
+        self.assertGreater(nfm, 2 * fm, (nfm, fm))          # the case FM exists for
+
+    def test_narrowband_sounds_the_same_as_nfm(self) -> None:
+        import numpy as np
+        from falconsdr.models import Modulation
+        a, b = self._demod(Modulation.NFM, 2500), self._demod(Modulation.FM, 2500)
+        self.assertLess(self._thd(b), 1.0)
+        rms = lambda x: 20 * np.log10(np.sqrt(np.mean(x ** 2)))
+        self.assertLess(abs(rms(a) - rms(b)), 1.0, (rms(a), rms(b)))   # same level after the AGC
+
+    def test_a_channel_two_steps_away_stays_out(self) -> None:
+        """A neighbour 25 kHz away, 10 dB stronger, must not capture the discriminator."""
+        from falconsdr.models import Modulation
+        clean = self._thd(self._demod(Modulation.FM, 5000))
+        with_neighbour = self._thd(self._demod(Modulation.FM, 5000, interferer=(25_000, 0.95)))
+        self.assertLess(with_neighbour, max(2.0, 3 * clean), (clean, with_neighbour))
+
+    def test_silence_reset_and_switching_modulation_stay_finite(self) -> None:
+        import numpy as np
+        from falconsdr.dsp import Demodulator
+        from falconsdr.models import Modulation
+        d = Demodulator(2_400_000, 12_500)
+        for mod in (Modulation.FM, Modulation.AM, Modulation.FM, Modulation.NFM, Modulation.FM):
+            out = d.demod(np.zeros(8192, dtype=np.complex64), mod, 5000.0)
+            self.assertTrue(np.all(np.isfinite(out)))
+        d.reset()
+        self.assertTrue(np.all(np.isfinite(d.demod(np.zeros(8192, dtype=np.complex64), Modulation.FM, 0.0))))
+
+    def test_a_strong_neighbour_15_khz_away_does_no_worse_than_nfm(self) -> None:
+        """US 2 m spacing: a neighbour 20 dB stronger must not hurt FM more than NFM (the filter cutoff trade-off)."""
+        import numpy as np
+        from falconsdr.models import Modulation
+
+        def sinad(audio, tone=1000.0, rate=12500):
+            spec = np.abs(np.fft.rfft(audio * np.hanning(audio.size))) ** 2
+            f = np.fft.rfftfreq(audio.size, 1 / rate)
+            fund = spec[np.abs(f - tone) < 25].sum()
+            return float(10 * np.log10(fund / (spec[(f > 100) & (f < 3500)].sum() - fund)))
+        nb = (15_000, 10.0)                                  # +20 dB
+        nfm, fm = sinad(self._demod(Modulation.NFM, 5000, interferer=nb)), sinad(self._demod(Modulation.FM, 5000, interferer=nb))
+        self.assertGreaterEqual(fm, nfm - 1.0, (nfm, fm))
+
+    def test_switching_between_wfm_and_fm_keeps_block_lengths(self) -> None:
+        """WFM and FM resample their audio from different rates: they must not share one resampler."""
+        import numpy as np
+        from falconsdr.dsp import Demodulator
+        from falconsdr.models import Modulation
+        fs, blk = 2_400_000, 72_000                          # 30 ms -> 375 audio samples
+        iq = (0.3 * np.exp(1j * 2 * np.pi * 5000 * np.arange(blk * 8) / fs)).astype(np.complex64)
+        d = Demodulator(fs, 12_500)
+        lengths = [d.demod(iq[i * blk:(i + 1) * blk], mod, 5000.0).size
+                   for i, mod in enumerate((Modulation.WFM,) * 2 + (Modulation.FM,) * 3 + (Modulation.WFM,) * 3)]
+        # The first block after a switch is a little short while that resampler fills (as for any modulation change);
+        # a shared resampler gave 47 or 3000 samples per block.
+        self.assertTrue(all(abs(n - 375) <= 25 for n in lengths), lengths)
+        self.assertTrue(all(abs(n - 375) <= 2 for n in lengths[3:5] + lengths[6:]), lengths)
+
+    def test_a_tiny_block_returns_empty_audio(self) -> None:
+        import numpy as np
+        from falconsdr.dsp import Demodulator
+        from falconsdr.models import Modulation
+        d = Demodulator(2_400_000, 12_500)
+        for n in (1, 50, 72_000, 1):
+            out = d.demod(np.ones(n, dtype=np.complex64), Modulation.FM, 0.0)
+            self.assertTrue(np.all(np.isfinite(out)))
+
+
+class SpyServerTest(unittest.TestCase):
+    """SpyServerBackend against a fake local TCP SpyServer."""
+
+    def _start_server(self, msg_type: int = 102, mflags: int = 0, payload_samples=None):
+        import socket
+        import struct
+        import threading
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+        cmds: list[tuple[int, bytes]] = []
+        stop = threading.Event()
+
+        def _recv_exact(conn, n):
+            buf = bytearray()
+            while len(buf) < n:
+                chunk = conn.recv(n - len(buf))
+                if not chunk:
+                    raise EOFError
+                buf.extend(chunk)
+            return bytes(buf)
+
+        def _send_msg(conn, mtype, flags, seq, body):
+            hdr = struct.pack("<5I", (2 << 24) | 1700, (flags << 16) | mtype, 1, seq, len(body))
+            conn.sendall(hdr + body)
+
+        def _serve():
+            try:
+                srv.settimeout(5.0)
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            with conn:
+                conn.settimeout(2.0)
+                seq = 0
+                streaming = False
+                try:
+                    while not stop.is_set():
+                        conn.settimeout(0.05)
+                        try:
+                            ch = _recv_exact(conn, 8)
+                            ctype, clen = struct.unpack("<II", ch)
+                            cbody = _recv_exact(conn, clen) if clen else b""
+                            cmds.append((ctype, cbody))
+                            if ctype == 0:   # HELLO -> DEVICE_INFO (Airspy R2: 10 MS/s, 8 decimation stages, max_gain=21)
+                                info = struct.pack("<12I", 1, 0x1234, 10_000_000, 8_000_000, 8, 22,
+                                                   21, 24_000_000, 1_750_000_000, 12, 0, 0)
+                                _send_msg(conn, 0, 0, seq, info)
+                                seq += 1
+                            elif ctype == 2 and len(cbody) >= 8:
+                                setting, val = struct.unpack("<II", cbody[:8])
+                                if setting == 1:
+                                    streaming = bool(val)
+                        except socket.timeout:
+                            pass
+                        if streaming:
+                            if payload_samples is not None:
+                                body = payload_samples
+                            elif msg_type == 100:     # UINT8_IQ
+                                body = bytes([192, 64] * 256)
+                            elif msg_type == 101:     # INT16_IQ
+                                body = struct.pack("<512h", *([16384, -16384] * 256))
+                            else:                     # FLOAT_IQ (103)
+                                body = struct.pack("<512f", *([0.5, -0.25] * 256))
+                            _send_msg(conn, msg_type, mflags, seq, body)
+                            seq += 1
+                            time.sleep(0.01)
+                except (EOFError, OSError):
+                    pass
+
+        t = threading.Thread(target=_serve, daemon=True)
+        t.start()
+        return port, cmds, stop, srv, t
+
+    def test_args_validation(self) -> None:
+        from falconsdr.sdr_backend import parse_spyserver_args
+        self.assertEqual(parse_spyserver_args("192.168.1.5"), ("192.168.1.5", 5555))
+        self.assertEqual(parse_spyserver_args("sdr.local:6000"), ("sdr.local", 6000))
+        self.assertEqual(parse_spyserver_args("host=192.168.1.5"), ("192.168.1.5", 5555))
+        self.assertEqual(parse_spyserver_args("host=sdr.local,port=6000"), ("sdr.local", 6000))
+        for bad in ("", "port=5555", "host=x,port=0", "host=x,port=70000", "host=x,port=nope", "x:0", "x:99999"):
+            with self.assertRaises(RuntimeError, msg=bad):
+                parse_spyserver_args(bad)
+
+    def test_handshake_decimation_int16_gain_and_retune(self) -> None:
+        import struct
+        import numpy as np
+        from falconsdr.sdr_backend import SpyServerBackend, open_real_backend
+        port, cmds, stop, srv, t = self._start_server(msg_type=101, mflags=20)   # +20 dB server digital gain -> /10
+        try:
+            b = open_real_backend("spyserver", f"host=127.0.0.1,port={port}", 2_400_000.0, "manual", 15.0)
+            self.assertIsInstance(b, SpyServerBackend)
+            # 10 MS/s / 2^2 = 2.5 MS/s is closest to 2.4 MS/s
+            self.assertEqual(b.sample_rate, 2_500_000.0)
+            self.assertEqual(b.gain_range_db, (0.0, 21.0))
+            iq = b.read(128)
+            self.assertEqual((iq.dtype, iq.size), (np.complex64, 128))
+            # (16384 / 32768) / 10^(20/20) = 0.5 / 10 = 0.05
+            self.assertAlmostEqual(float(iq[0].real), 0.05, places=4)
+            self.assertAlmostEqual(float(iq[0].imag), -0.05, places=4)
+            b.set_frequency(121_500_000)
+            b.set_gain("manual", 12.0)
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not any(
+                ctype == 2 and len(body) >= 8 and struct.unpack("<II", body[:8]) == (2, 12) for ctype, body in cmds
+            ):
+                time.sleep(0.02)
+            b.close()
+        finally:
+            stop.set()
+            srv.close()
+            t.join(timeout=2.0)
+        settings = [struct.unpack("<II", body[:8]) for ctype, body in cmds if ctype == 2 and len(body) >= 8]
+        self.assertIn((101, 121_500_000), settings)   # IQ_FREQUENCY
+        self.assertIn((2, 12), settings)              # GAIN
+
+    def test_uint8_and_float_iq_formats(self) -> None:
+        import numpy as np
+        from falconsdr.sdr_backend import SpyServerBackend
+        for mtype, expected_re, expected_im in ((100, (192 - 128) / 128.0, (64 - 128) / 128.0), (103, 0.5, -0.25)):
+            port, _cmds, stop, srv, t = self._start_server(msg_type=mtype, mflags=0)
+            try:
+                b = SpyServerBackend(f"host=127.0.0.1,port={port}", 2_500_000.0, "manual", 10.0)
+                iq = b.read(64)
+                self.assertEqual(iq.dtype, np.complex64)
+                self.assertAlmostEqual(float(iq[0].real), expected_re, places=4)
+                self.assertAlmostEqual(float(iq[0].imag), expected_im, places=4)
+                b.close()
+            finally:
+                stop.set()
+                srv.close()
+                t.join(timeout=2.0)
+
+
+class ExtendedNativeSdrTest(unittest.TestCase):
+    """Mocked-ctypes verification for Airspy HF+, HydraSDR RFOne, bladeRF and PlutoSDR native backends."""
+
+    def test_airspyhf_backend_opens_maps_gain_and_streams_cf32(self) -> None:
+        import ctypes
+        from unittest import mock
+        import numpy as np
+        from falconsdr import sdr_native
+
+        calls: list[tuple] = []
+        class _Lib:
+            cb = None
+            def __getattr__(self, name):
+                def fn(*args):
+                    calls.append((name, *[getattr(a, "value", a) for a in args[1:]]))
+                    if name in ("airspyhf_open", "airspyhf_open_sn"):
+                        args[0]._obj.value = 11
+                    elif name == "airspyhf_get_samplerates":
+                        if args[2] == 0:
+                            args[1]._obj.value = 2
+                        else:
+                            args[1][0], args[1][1] = 768_000, 384_000
+                    elif name == "airspyhf_start":
+                        _Lib.cb = args[1]
+                    return 0
+                return fn
+
+        lib = _Lib()
+        with mock.patch.object(sdr_native, "airspyhf_library", lambda: lib), \
+                mock.patch.object(sdr_native.SoapyBackend, "_wait_for_reopen_cooldown", staticmethod(lambda: None)), \
+                mock.patch.object(sdr_native.SoapyBackend, "_record_close_time", staticmethod(lambda: None)):
+            b = sdr_native.AirspyHfBackend("", 768_000.0, "manual", 30.0)
+            self.assertEqual(b.sample_rate, 768_000.0)
+            self.assertIn(("airspyhf_set_hf_agc", 0), calls)
+            self.assertIn(("airspyhf_set_hf_lna", 0), calls)
+            self.assertIn(("airspyhf_set_hf_att", 3), calls)
+            arr = np.array([0.25, -0.5, 0.75, -0.125], dtype=np.float32)
+            xfer = sdr_native._AirspyHfTransfer(
+                device=11, samples=arr.ctypes.data, sample_count=2, dropped_samples=0, ctx=0,
+            )
+            _Lib.cb(ctypes.byref(xfer))
+            iq = b.read(2)
+            self.assertAlmostEqual(float(iq[0].real), 0.25, places=5)
+            self.assertAlmostEqual(float(iq[0].imag), -0.5, places=5)
+            b.set_gain("manual", 54.0)
+            self.assertIn(("airspyhf_set_hf_lna", 1), calls)
+            b.set_gain("auto", 0.0)
+            self.assertIn(("airspyhf_set_hf_agc", 1), calls)
+            b.close()
+
+    def test_hydrasdr_backend_opens_and_streams_float32(self) -> None:
+        import ctypes
+        from unittest import mock
+        import numpy as np
+        from falconsdr import sdr_native
+
+        calls: list[tuple] = []
+        class _Lib:
+            cb = None
+            def __getattr__(self, name):
+                def fn(*args):
+                    calls.append((name, *[getattr(a, "value", a) for a in args[1:]]))
+                    if name in ("hydrasdr_open", "hydrasdr_open_sn"):
+                        args[0]._obj.value = 22
+                    elif name == "hydrasdr_get_samplerates":
+                        if args[2] == 0:
+                            args[1]._obj.value = 2
+                        else:
+                            args[1][0], args[1][1] = 10_000_000, 2_500_000
+                    elif name == "hydrasdr_start_rx":
+                        _Lib.cb = args[1]
+                    return 0
+                return fn
+
+        lib = _Lib()
+        with mock.patch.object(sdr_native, "hydrasdr_library", lambda: lib), \
+                mock.patch.object(sdr_native.SoapyBackend, "_wait_for_reopen_cooldown", staticmethod(lambda: None)), \
+                mock.patch.object(sdr_native.SoapyBackend, "_record_close_time", staticmethod(lambda: None)):
+            b = sdr_native.HydraSdrBackend("", 2_500_000.0, "manual", 14.0)
+            self.assertEqual(b.sample_rate, 2_500_000.0)
+            self.assertIn(("hydrasdr_set_rf_bias", 0), calls)
+            self.assertIn(("hydrasdr_set_sensitivity_gain", 14), calls)
+            arr = np.array([0.5, 0.25, -0.5, 0.0], dtype=np.float32)
+            xfer = sdr_native._HydraSdrTransfer(
+                device=22, ctx=0, samples=arr.ctypes.data, sample_count=2, dropped_samples=0, sample_type=0,
+            )
+            _Lib.cb(ctypes.byref(xfer))
+            iq = b.read(2)
+            self.assertAlmostEqual(float(iq[0].real), 0.5, places=5)
+            self.assertAlmostEqual(float(iq[1].real), -0.5, places=5)
+            b.close()
+
+    def test_bladerf_backend_scales_sc16_q11_and_sets_gain(self) -> None:
+        import ctypes
+        from unittest import mock
+        import numpy as np
+        from falconsdr import sdr_native
+
+        calls: list[tuple] = []
+        class _Lib:
+            def __getattr__(self, name):
+                def fn(*args):
+                    calls.append((name, *[getattr(a, "value", a) for a in args[1:]]))
+                    if name == "bladerf_open":
+                        args[0]._obj.value = 33
+                    elif name == "bladerf_set_sample_rate":
+                        args[3]._obj.value = int(getattr(args[2], "value", args[2]))
+                    elif name == "bladerf_sync_rx":
+                        n = int(getattr(args[2], "value", args[2]))
+                        buf = (ctypes.c_int16 * (n * 2)).from_address(getattr(args[1], "value", args[1]))
+                        for i in range(n):
+                            buf[2 * i] = 1024       # 1024 / 2048 = 0.5
+                            buf[2 * i + 1] = -512   # -512 / 2048 = -0.25
+                    return 0
+                return fn
+
+        lib = _Lib()
+        with mock.patch.object(sdr_native, "bladerf_library", lambda: lib), \
+                mock.patch.object(sdr_native.SoapyBackend, "_wait_for_reopen_cooldown", staticmethod(lambda: None)), \
+                mock.patch.object(sdr_native.SoapyBackend, "_record_close_time", staticmethod(lambda: None)):
+            b = sdr_native.BladeRfBackend("", 2_400_000.0, "manual", 40.0)
+            iq = b.read(16)
+            self.assertEqual((iq.dtype, iq.size), (np.complex64, 16))
+            self.assertAlmostEqual(float(iq[0].real), 0.5, places=5)
+            self.assertAlmostEqual(float(iq[0].imag), -0.25, places=5)
+            self.assertIn(("bladerf_set_gain", 0, 40), calls)
+            b.set_gain("auto", 0.0)
+            self.assertIn(("bladerf_set_gain_mode", 0, sdr_native._BLADERF_GAIN_DEFAULT), calls)
+            b.close()
+
+    def test_plutosdr_backend_scales_12bit_and_guards_libiio_v1(self) -> None:
+        import ctypes
+        from unittest import mock
+        import numpy as np
+        from falconsdr import sdr_native
+
+        raw = np.array([1024, -1024, 512, 0] * 4, dtype=np.int16)
+        raw_ptr = raw.ctypes.data
+
+        class _Lib:
+            def iio_create_context_from_uri(self, uri): return 100
+            def iio_context_find_device(self, ctx, name): return 200 if name == b"ad9361-phy" else 300
+            def iio_device_find_channel(self, dev, name, output): return 400
+            def iio_channel_attr_write_longlong(self, ch, attr, val): return 0
+            def iio_channel_attr_write_double(self, ch, attr, val): return 0
+            def iio_channel_attr_write_bool(self, ch, attr, val): return 0
+            def iio_channel_attr_write(self, ch, attr, val): return 0
+            def iio_channel_enable(self, ch): pass
+            def iio_channel_disable(self, ch): pass
+            def iio_device_create_buffer(self, dev, count, cyclic): return 500
+            def iio_buffer_refill(self, buf): return raw.nbytes
+            def iio_buffer_first(self, buf, ch): return raw_ptr
+            def iio_buffer_destroy(self, buf): pass
+            def iio_context_destroy(self, ctx): pass
+
+        lib = _Lib()
+        with mock.patch.object(sdr_native, "iio_library", lambda: lib), \
+                mock.patch.object(sdr_native.SoapyBackend, "_wait_for_reopen_cooldown", staticmethod(lambda: None)), \
+                mock.patch.object(sdr_native.SoapyBackend, "_record_close_time", staticmethod(lambda: None)):
+            b = sdr_native.PlutoSdrBackend("uri=ip:192.168.2.1", 2_400_000.0, "manual", 35.0)
+            iq = b.read(8)
+            self.assertEqual((iq.dtype, iq.size), (np.complex64, 8))
+            self.assertAlmostEqual(float(iq[0].real), 0.5, places=5)
+            self.assertAlmostEqual(float(iq[0].imag), -0.5, places=5)
+            b.close()
+
+        # libiio 1.x lacks iio_create_context_from_uri -> iio_library() must safely return None.
+        prev_tried, prev_lib = sdr_native._iio_tried, sdr_native._iio_lib
+        sdr_native._iio_tried = False
+        sdr_native._iio_lib = None
+        try:
+            with mock.patch.object(sdr_native, "_find_library", return_value=object()):
+                self.assertIsNone(sdr_native.iio_library())
+        finally:
+            sdr_native._iio_tried = prev_tried
+            sdr_native._iio_lib = prev_lib
+
+    def test_usb_ids_cover_new_families(self) -> None:
+        from falconsdr.sdr_native import usb_family
+        self.assertEqual(usb_family("38af", "0001"), "hydrasdr")
+        self.assertEqual(usb_family("2cf0", "5246"), "bladerf")
+        self.assertEqual(usb_family("0456", "b673"), "plutosdr")
+        self.assertEqual(usb_family("03eb", "800c"), "airspyhf")
 
 
 if __name__ == "__main__":

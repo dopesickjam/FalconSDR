@@ -46,6 +46,8 @@ export function decodersCard(box) {
   let starting = '';   // the add-on being started: stopping the scanner and waiting for the receiver takes seconds
   let timer = null;
   let dead = false;
+  let wmbusDrivers = null;   // lazy-loaded from /api/addons/wmbus-drivers when wmbusmeters is installed
+  let editingMeter = null;   // { idx, name, id, driver, keySet } while editing a saved meter
 
   async function act(path, body) {
     busy = true;
@@ -54,14 +56,17 @@ export function decodersCard(box) {
       toast(t('Starting… the scanner stops first and the receiver needs a moment.'));
       render();
     }
+    let ok = false;
     try {
       const r = await api.post(path, body);
       rows = r.addons;
       await loadSettings();     // the navigation shows "Messages" as soon as something is on
+      ok = true;
     } catch (e) { errorToast(e); }
     busy = false;
     starting = '';
     if (!dead) render();
+    return ok;
   }
 
   // The TETRA speech codec: ETSI's own code, fetched from etsi.org and compiled here - never shipped by FalconSDR.
@@ -91,8 +96,13 @@ export function decodersCard(box) {
     try { rows = (await api.get('/api/addons')).addons; } catch { return; }
     if (dead) return;
     const a = document.activeElement;
-    const editing = box.contains(a) && ['INPUT', 'SELECT', 'SUMMARY'].includes(a.tagName);   // a refresh would wipe what is being typed
+    const editing = editingMeter !== null || (box.contains(a) && ['INPUT', 'SELECT', 'SUMMARY'].includes(a.tagName));   // a refresh would wipe what is being typed
     if (!busy && !editing) render();
+    const wmb = rows.find((r) => r.id === 'wmbusmeters');
+    if (wmb && wmb.installed && wmbusDrivers === null) {
+      wmbusDrivers = [];
+      api.get('/api/addons/wmbus-drivers').then((r) => { wmbusDrivers = r.drivers || []; if (!dead && !busy && editingMeter === null) render(); }).catch(() => {});
+    }
     if (rows.some((r) => (r.install && r.install.running) || (r.codec_install && r.codec_install.running))) { clearInterval(timer); timer = setInterval(load, 1500); } else { clearInterval(timer); timer = setInterval(load, 3000); }
   }
 
@@ -114,10 +124,30 @@ export function decodersCard(box) {
 
   // -- settings of an external program: friendly controls that the server turns into the program's flags ------
   const BANDS = () => [
-    ['433', t('433.92 MHz - most sensors')], ['868', t('868.3 MHz - European 868 MHz sensors')], ['315', t('315 MHz - US sensors and tyre pressure')],
-    ['345', t('345 MHz - security sensors')], ['915', t('915 MHz - US meters and sensors')], ['wmbus', t('868.95 MHz - wireless M-Bus meters (water, heat)')],
-    ['433+868', t('433.92 and 868.3 MHz (switches between them)')], ['custom', t('Own frequencies…')],
+    ['433', '433.92 MHz', t('most sensors')],
+    ['868', '868.3 MHz', t('European 868 MHz')],
+    ['wmbus', '868.95 MHz', t('wM-Bus (water, heat)')],
+    ['315', '315 MHz', t('US & tyre pressure')],
+    ['345', '345 MHz', t('security sensors')],
+    ['915', '915 MHz', t('US meters & sensors')],
   ];
+  const BAND_MHZ = { '433': 433.92, '868': 868.3, wmbus: 868.95, '315': 315, '345': 345, '915': 915 };
+  const countWindows = (mhzList) => {
+    const sorted = [...new Set(mhzList.map(Number).filter((x) => x > 0))].sort((a, b) => a - b);
+    let n = 0;
+    for (let i = 0; i < sorted.length;) {
+      const start = sorted[i];
+      n += 1;
+      while (i < sorted.length && sorted[i] - start <= 1.8) i += 1;
+    }
+    return n;
+  };
+  const selectedBands = (o) => {
+    if (Array.isArray(o.bands)) return o.bands;
+    if (o.band === '433+868') return ['433', '868'];
+    if (o.band === 'custom') return [];
+    return o.band ? [o.band] : ['433'];
+  };
   const setOption = (a, key, value) => act('/api/addons/configure', { id: a.id, options: { [key]: value } });
   const numberOption = (a, key, attrs) => h('input', { type: 'number', value: a.options[key], style: { width: '110px' }, ...attrs,
     onchange: (e) => setOption(a, key, e.target.value) });
@@ -165,17 +195,105 @@ export function decodersCard(box) {
     const o = a.options;
     const rowsOut = [];
     if (a.id === 'rtl_433') {
-      rowsOut.push(setting(t('Band'), t('Which frequencies to listen to. Most weather stations and thermometers use 433.92 MHz; many European sensors use 868.3 MHz.'),
-        select(BANDS(), o.band, (v) => setOption(a, 'band', v), { style: { width: 'auto' } })));
+      const active = selectedBands(o);
       const custom = (o.custom_mhz || '').split(/\s+/).filter(Boolean);
-      if (o.band === 'custom') {
-        const input = h('input', { value: o.custom_mhz, placeholder: '433.92, 868.3', style: { width: '220px' }, 'aria-label': t('Frequencies (MHz)') });
-        rowsOut.push(setting(t('Frequencies (MHz)'), t('Separated by spaces or "comma and space".'),
-          h('div.row.wrap', input, h('button', { onclick: () => setOption(a, 'custom_mhz', input.value) }, t('Save')))));
+      const toggleBand = (id) => {
+        const next = active.includes(id) ? active.filter((x) => x !== id) : [...active, id];
+        if (!next.length && !custom.length) {
+          toast(t('Keep at least one band or enter your own frequency.'));
+          return;
+        }
+        setOption(a, 'bands', next);
+      };
+      const picks = h('div.band-picks', ...BANDS().map(([id, freq, hint]) => {
+        const on = active.includes(id);
+        return h('button.band-pick', { type: 'button', class: on ? 'on' : '', 'aria-pressed': String(on), onclick: () => toggleBand(id) },
+          h('b', freq), h('span', hint));
+      }));
+      rowsOut.push(setting(t('Bands'), t('Select one or more bands. Nearby bands (like 868.3 and 868.95 MHz) are received simultaneously in one capture window; distant bands switch automatically.'), picks));
+      const allMhz = [...active.map((id) => BAND_MHZ[id]).filter(Boolean), ...custom.map((v) => parseFloat(v.replace(',', '.'))).filter((x) => x > 0)];
+      const uniqueMhz = [...new Set(allMhz)];
+      const winCount = countWindows(uniqueMhz);
+      if (uniqueMhz.length > 1 && winCount === 1) {
+        rowsOut.push(h('p.faint.small', { style: { margin: 0 } },
+          t('All selected frequencies fit in one capture window — received simultaneously without switching.')));
       }
-      if (o.band === '433+868' || (o.band === 'custom' && custom.length > 1)) {
-        rowsOut.push(setting(t('Switch every (seconds)'), t('With several frequencies the receiver listens to each in turn.'), numberOption(a, 'hop_s', { min: 1, max: 3600 })));
+      const wmb = rows.find((r) => r.id === 'wmbusmeters');
+      const wmbCount = wmb && wmb.installed && wmb.options && Array.isArray(wmb.options.meters) ? wmb.options.meters.length : 0;
+      const hasWmbusBand = active.includes('wmbus') || uniqueMhz.some((f) => Math.abs(f - 868.95) < 0.05);
+      if (wmb && !wmb.installed && hasWmbusBand) {
+        rowsOut.push(h('p.faint.small', { style: { margin: 0 } },
+          t('Install wM-Bus meters below to decode your own water, heat or gas meters automatically inside rtl_433.')));
+      } else if (wmb && wmb.installed && !wmbCount && hasWmbusBand) {
+        rowsOut.push(h('p.faint.small', { style: { margin: 0 } },
+          t('wM-Bus meters is installed — add your own meter IDs in its card below to decode them automatically here.')));
+      } else if (wmbCount && hasWmbusBand) {
+        rowsOut.push(h('p.faint.small', { style: { margin: 0 } },
+          t('Your configured wM-Bus meters ({n}) are also decoded automatically here when 868.95 MHz is selected.', { n: wmbCount })));
+      } else if (wmbCount) {
+        rowsOut.push(h('p.faint.small', { style: { margin: 0 } },
+          t('Select 868.95 MHz above to also decode your {n} configured wM-Bus meters here.', { n: wmbCount })));
       }
+      const input = h('input', { value: o.custom_mhz, placeholder: '868.5, 433.42', style: { width: '220px' }, 'aria-label': t('Extra frequencies (MHz)') });
+      rowsOut.push(setting(t('Extra frequencies (MHz)'), t('Optional: added alongside the selected bands (separated by spaces or "comma and space").'),
+        h('div.row.wrap', input, h('button', { onclick: () => setOption(a, 'custom_mhz', input.value) }, t('Save')))));
+      if (winCount > 1) {
+        rowsOut.push(setting(t('Switch every (seconds)'),
+          uniqueMhz.length > winCount
+            ? t('Switches between {n} capture windows; nearby frequencies inside a window are received simultaneously.', { n: winCount })
+            : t('With several frequencies the receiver listens to each in turn.'),
+          numberOption(a, 'hop_s', { min: 1, max: 3600 })));
+      }
+    }
+    if (a.id === 'wmbusmeters') {
+      const meters = Array.isArray(o.meters) ? o.meters : [];
+      const ed = editingMeter;
+      const removeMeter = (idx) => { editingMeter = null; setOption(a, 'meters', meters.filter((_, i) => i !== idx)); };
+      const startEdit = (idx) => {
+        const m = meters[idx];
+        editingMeter = { idx, name: m.name, id: m.id, driver: m.driver || 'auto', keySet: !!(m.key_set || (m.key && m.key !== 'NOKEY')) };
+        render();
+      };
+      const nameIn = h('input', { value: ed ? ed.name : '', placeholder: t('Name (e.g. Water meter)'), style: { width: '160px' }, 'aria-label': t('Meter name') });
+      const idIn = h('input', { value: ed ? ed.id : '', placeholder: t('ID (hex, e.g. 2198715e)'), style: { width: '150px' }, 'aria-label': t('Meter ID') });
+      const drvList = h('datalist', { id: 'wmbus-drivers' },
+        ...(wmbusDrivers || [{ name: 'auto', type: 'Auto' }]).map((d) => h('option', { value: d.name }, d.type ? `${d.name} (${d.type})` : d.name)));
+      const drvIn = h('input', { value: ed ? ed.driver : 'auto', list: 'wmbus-drivers', placeholder: 'auto', style: { width: '110px' }, 'aria-label': t('Driver') });
+      const keyIn = h('input', {
+        type: 'password', autocomplete: 'off',
+        placeholder: ed && ed.keySet ? t('Leave empty to keep saved key, or NOKEY') : t('AES key (32 hex, or empty / NOKEY)'),
+        style: { width: '240px' }, 'aria-label': t('AES key'),
+      });
+      const saveMeter = async () => {
+        const mid = idIn.value.trim();
+        if (!mid) { toast(t('Enter the meter ID first.')); return; }
+        const rawKey = keyIn.value.trim();
+        const key = rawKey ? rawKey : (ed && ed.keySet ? '••••••••' : 'NOKEY');
+        const entry = { name: nameIn.value.trim() || t('Meter'), id: mid, driver: drvIn.value.trim() || 'auto', key };
+        if (ed) editingMeter = { ...ed, name: entry.name, id: mid, driver: entry.driver };
+        const next = ed ? meters.map((m, i) => (i === ed.idx ? entry : m)) : [...meters, entry];
+        if (await setOption(a, 'meters', next)) {
+          editingMeter = null;
+          if (!dead) render();
+        }
+      };
+      const rowsList = meters.length
+        ? h('div.col', { style: { gap: '6px', width: '100%' } }, ...meters.map((m, i) => h('div.row.wrap', { style: { gap: '8px', alignItems: 'center' } },
+          h('b', m.name),
+          h('span.chip.mono', `#${m.id}`),
+          h('span.chip', m.driver),
+          h('span.faint.small', (m.key_set || (m.key && m.key !== 'NOKEY')) ? t('AES key set') : t('no key')),
+          h('span.spacer'),
+          h('button.ghost.small', { onclick: () => startEdit(i) }, t('Edit')),
+          h('button.ghost.small.danger', { onclick: () => removeMeter(i) }, icon('trash'), t('Remove')))))
+        : h('p.faint.small', { style: { margin: 0 } }, t('No meters configured yet.'));
+      rowsOut.push(h('div.col', { style: { gap: '8px', paddingTop: '12px', borderTop: '1px solid var(--separator)' } },
+        h('div', h('b', t('Your meters')), h('p.faint.small', { style: { margin: '2px 0 0' } },
+          t('Only the exact meter IDs listed here are decoded — use only for your own meters. Encrypted meters require the 32-character AES-128 key from your utility or vendor; keys are stored masked and never guessed.'))),
+        rowsList, drvList,
+        h('div.row.wrap', { style: { gap: '6px' } }, nameIn, idIn, drvIn, keyIn,
+          h('button', { onclick: saveMeter }, ed ? t('Save meter') : t('Add meter')),
+          ed ? h('button.ghost', { onclick: () => { editingMeter = null; render(); } }, t('Cancel')) : null)));
     }
     if (a.id === 'rtl_433') {
       rowsOut.push(setting(t('Capture width'), t('Wider is needed by some meters and tyre sensors; automatic is right for most.'),
@@ -206,6 +324,8 @@ export function decodersCard(box) {
       h('div.row.wrap.addon-head', h('b.addon-name', a.name), ...status, h('span.spacer'),
         external || !a.installed ? null : toggle(a.enabled ? t('On') : t('Off'), a.enabled, (v) => act('/api/addons/configure', { id: a.id, enabled: v }))),
       h('p.muted', { style: { margin: 0 } }, t(a.summary)),
+      a.id === 'wmbusmeters' ? h('p.faint.small', { style: { margin: 0 } },
+        t('Once installed, you do not need to run this separately: your saved meters are also decoded automatically inside rtl_433 whenever 868.95 MHz is selected (alongside 868.3 or 433 MHz sensors).')) : null,
       h('p.faint.small', { style: { margin: 0 } }, t('Licence: {license}', { license: t(a.license) })),
     ];
     if (!external && !a.installed) {

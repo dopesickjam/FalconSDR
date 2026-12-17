@@ -10,7 +10,7 @@ on:
       tag:
         description: Release tag to build and attach the app to
         required: true
-        default: v1.7.0
+        default: v1.9.0
       ref:
         description: Branch, tag or commit to build (empty = the tag; set a branch while the release is still a draft)
         required: false
@@ -41,12 +41,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      # libhackrf + libairspy (BSD-3-Clause; libusb LGPL-2.1) from Homebrew, bundled like on Linux/Windows
-      # (AGENTS.md gotcha 55). The self-test below requires them: a build without them fails.
-      - name: HackRF and Airspy libraries
+      # libhackrf + libairspy (BSD-3-Clause; libusb LGPL-2.1) and librtlsdr 2.0.3+ (GPL-2.0-or-later, Blog V4L
+      # support - issue #20) from Homebrew, bundled like on Linux/Windows (AGENTS.md gotcha 55).
+      # hackrf is installed with --ignore-dependencies because libhackrf.dylib only links libusb (fftw -> libomp
+      # is only used by the hackrf_sweep CLI tool, and libomp 23+ has no Intel macOS bottle so it built LLVM from source).
+      - name: HackRF, Airspy and RTL-SDR libraries
         run: |
-          brew install hackrf airspy
-          for lib in libhackrf libairspy; do ls -la "$(brew --prefix)/lib/$lib.dylib"; done
+          brew install libusb airspy librtlsdr
+          brew install --ignore-dependencies hackrf
+          for lib in libhackrf libairspy librtlsdr; do ls -la "$(brew --prefix)/lib/$lib.dylib"; done
       - name: Build FalconSDR.app
         # Same bundling rules as packaging/linux-deb/build.sh (AGENTS.md gotcha 35/43).
         run: |
@@ -67,6 +70,7 @@ jobs:
             --collect-data imageio_ffmpeg --collect-all pip \
             --add-binary "$(brew --prefix)/lib/libhackrf.dylib:." \
             --add-binary "$(brew --prefix)/lib/libairspy.dylib:." \
+            --add-binary "$(brew --prefix)/lib/librtlsdr.dylib:." \
             main.py
       - name: Self-test of the built app
         env:
@@ -77,17 +81,24 @@ jobs:
           rc=$?
           cat ~/.config/FalconSDR/falconsdr.log 2>/dev/null
           exit $rc
-      # BSD-3-Clause (libhackrf, libairspy) wants its notice with a binary; the same file the Windows/Linux packages carry.
+      # BSD-3-Clause (libhackrf, libairspy) wants its notice with a binary; GPL/LGPL (FalconSDR, librtlsdr, libusb)
+      # need the full licence text and corresponding source pointers alongside the distributed app bundle.
       - name: Third-party licences
         run: |
+          cp LICENSE dist/FalconSDR.app/Contents/Resources/LICENSE.txt
           out=dist/FalconSDR.app/Contents/Resources/THIRD-PARTY-LICENSES.txt
           venv/bin/python packaging/collect_licenses.py "$out"
           { for f in libhackrf libairspy; do
               printf '\n==============================================================================\n%s (bundled shared library)\n==============================================================================\n\n' "$f"
               cat "packaging/licenses/$f-BSD-3-Clause.txt"
             done
-            for l in "$(brew --prefix libusb)"/COPYING*; do
-              [ -f "$l" ] && { printf '\n==============================================================================\nlibusb (bundled shared library - Homebrew licence file %s)\n==============================================================================\n\n' "$(basename "$l")"; cat "$l"; }
+            for pkg_src in "libusb:LGPL-2.1-or-later:https://github.com/libusb/libusb" "librtlsdr:GPL-2.0-or-later:https://gitea.osmocom.org/sdr/rtl-sdr"; do
+              pkg="${pkg_src%%:*}"; rest="${pkg_src#*:}"; lic="${rest%%:*}"; src="${rest#*:}"
+              ver="$(brew list --versions "$pkg" 2>/dev/null || echo "$pkg")"
+              printf '\n==============================================================================\n%s (bundled shared library from Homebrew)\n==============================================================================\n\nLicence: %s\nCorresponding source: %s\n\n' "$ver" "$lic" "$src"
+              for l in "$(brew --prefix "$pkg")"/COPYING* "$(brew --prefix "$pkg")"/LICENSE*; do
+                [ -f "$l" ] && cat "$l"
+              done
             done; } >> "$out"
           grep -c "bundled shared library" "$out"
       # PyInstaller seals the bundle (ad-hoc) when it builds it; the licence file above was added afterwards, which

@@ -1,6 +1,6 @@
 // "Listen": the live scanner - what's on air now, controls, spectrum, quick
 // settings, the scanned bands and the activity feed.
-import { NETWORK, groupDevices, groupOf, groupOfExtra, heldGroups, isTwice, nextGroup, takenByExtra, usableFor } from './dongles.js';
+import { NETWORK, isNetwork, groupDevices, groupOf, groupOfExtra, heldGroups, isTwice, nextGroup, takenByExtra, usableFor } from './dongles.js';
 import { api, confirmDialog, errorToast, fmtChannel, fmtMHz, h, icon, modal, mount, select, seg, slider, t, toast, toggle } from '../core.js';
 import { BOOST_STEPS_DB, liveAudio } from '../live-audio.js';
 import { S, cfg, confirmRecording, loadSettings, on, patchConfig, setFastPolling } from '../state.js';
@@ -13,11 +13,14 @@ const isWindows = () => S.settings.capabilities.platform === 'win32';
 
 // How a receiver is opened (config.device.driver): the label is chosen here, at the point of use, so it follows the language.
 const methodLabel = (m) => ({
-  soapy: t('SoapySDR'), librtlsdr: t('librtlsdr'), rtl_tcp: t('rtl_tcp'),
-  libhackrf: t('libhackrf (experimental)'), libairspy: t('libairspy (experimental)'), sdrplay_api: t('SDRplay API (experimental)'),
+  soapy: t('SoapySDR'), librtlsdr: t('librtlsdr'), rtl_tcp: t('rtl_tcp'), spyserver: t('SpyServer (experimental)'),
+  libhackrf: t('libhackrf (experimental)'), libairspy: t('libairspy (experimental)'),
+  libairspyhf: t('libairspyhf (experimental)'), libhydrasdr: t('libhydrasdr (experimental)'),
+  libbladeRF: t('libbladeRF (experimental)'), libiio: t('libiio (experimental)'),
+  sdrplay_api: t('SDRplay API (experimental)'),
 }[m] || m);
-const stripMethod = (label) => label.replace(/ \((librtlsdr|libhackrf|libairspy|SDRplay API)\)/, '');
-const FAMILY_NAMES = { hackrf: 'HackRF', airspy: 'Airspy', airspyhf: 'Airspy HF+', sdrplay: 'SDRplay' };
+const stripMethod = (label) => label.replace(/ \((librtlsdr|libhackrf|libairspy|libairspyhf|libhydrasdr|libbladeRF|libiio|SDRplay API)\)/, '');
+const FAMILY_NAMES = { hackrf: 'HackRF', airspy: 'Airspy', airspyhf: 'Airspy HF+', hydrasdr: 'HydraSDR', bladerf: 'bladeRF', plutosdr: 'PlutoSDR', sdrplay: 'SDRplay' };
 // The SDRplay API's installer brings its own WinUSB driver: Zadig on an RSP would replace it.
 const isSdrplay = (driver) => /^sdrplay/.test(driver || '');
 export function driverHelp() {
@@ -105,11 +108,13 @@ export function listenView(root) {
   // program decodes right now, and the way back.
   const addonRecent = h('div.col');
   const addonTitle = h('div.row.wrap');
+  const addonTuner = h('div.addon-tuner.hidden');
   const addonNote = h('p.muted', { style: { margin: '4px 0 8px' } });
   const addonFilter = h('div.row.wrap');
   const addonBars = h('div.col', { style: { gap: '4px' } });
   const addonPanel = h('section.card.addon-panel.hidden',
     addonTitle,
+    addonTuner,
     addonNote,
     h('div.row.wrap', h('button.primary.big', { onclick: async () => { try { await api.post('/api/addons/stop', {}); } catch (e) { errorToast(e); } } }, icon('stop'), t('Stop and resume scanning')),
       h('a.btn.ghost', { href: '#/messages' }, t('Open Messages'))),
@@ -161,6 +166,33 @@ export function listenView(root) {
     mount(addonTitle, h('span.chip.good.live', h('span.dot'), running.length > 1 ? t('{name} are using receivers', { name: running.join(', ') }) : t('{name} is using the receiver', { name: names[live.addon] || live.addon })),
       h('span.faint.small', t('running for {time}', { time: clock })), h('span.spacer'),
       h('span.faint.small', t('{n} messages decoded', { n: addonSeen.length })));
+    const tun = live.addon_tuning;
+    const activeFreqs = (tun && Array.isArray(tun.active_freqs_hz)) ? tun.active_freqs_hz : [];
+    addonTuner.classList.toggle('hidden', !activeFreqs.length);
+    if (activeFreqs.length) {
+      const fmtF = (hz) => ((hz % 1000 === 0) ? (hz / 1e6).toFixed(3) : (hz / 1e6).toFixed(4));
+      const allFreqs = Array.isArray(tun.all_freqs_hz) ? tun.all_freqs_hz : activeFreqs;
+      const waiting = allFreqs.filter((f) => !activeFreqs.includes(f));
+      const mainReadout = activeFreqs.length === 1
+        ? h('div.freq', fmtF(activeFreqs[0]), h('small', 'MHz'))
+        : h('div.addon-freqs', ...activeFreqs.map((f, i) => [i ? h('span.sep', '·') : null, h('span.freq', fmtF(f), h('small', 'MHz'))]).flat());
+      const subParts = [];
+      if (activeFreqs.length > 1) {
+        subParts.push(tun.center_hz
+          ? t('Simultaneous capture · center {f} MHz', { f: fmtF(tun.center_hz) })
+          : t('Simultaneous capture'));
+      }
+      if (tun.window_count > 1) {
+        const left = typeof tun.next_hop_in_s === 'number' ? tun.next_hop_in_s : (tun.hop_s || 30);
+        subParts.push(t('Window {i}/{n} · next switch in {s} s', { i: (tun.window_index || 0) + 1, n: tun.window_count, s: left }));
+      }
+      mount(addonTuner,
+        mainReadout,
+        subParts.length ? h('div.faint.small', subParts.join(' · ')) : null,
+        waiting.length ? h('div.row.wrap', { style: { gap: '6px' } },
+          h('span.faint.small', t('Next:')),
+          ...waiting.map((f) => h('span.chip.mono', `${fmtF(f)} MHz`))) : null);
+    }
     const groups = fold(shown).slice(-8).reverse();
     mount(addonRecent, ...(groups.length ? groups.map((g) => eventLine(g.last, g.count))
       : [h('div.empty', t('Waiting for the first message…'))]));
@@ -306,6 +338,8 @@ export function listenView(root) {
 
   // ---------------------------------------------------------- quick settings
   let gainSlider = null;
+  // On phones/touch screens, collapse rarely-changed timing & filter sliders so scrolling never bumps Tuning time.
+  let moreOpen = !(window.matchMedia && window.matchMedia('(max-width: 720px), (pointer: coarse)').matches);
   function renderQuick() {
     const c = cfg();
     const gainMode = c.device.gain_mode;
@@ -316,6 +350,15 @@ export function listenView(root) {
     const nr = slider({ name: t('Noise reduction strength'), min: 0, max: 100, step: 1, value: Math.round(c.noise_reduction.strength * 100), unit: '%', oninput: (v) => patchConfig({ noise_reduction: { strength: v / 100 } }) });
     nr.input.disabled = !c.noise_reduction.enabled;
     const ownTrigger = c.bands.filter((b) => b.enabled && b.trigger_level_dbfs != null);
+    const more = h('details.quick-more', { open: moreOpen, ontoggle: (e) => { moreOpen = e.target.open; } },
+      h('summary', t('Scan timing and filters')),
+      h('div.col', { style: { gap: '12px' } },
+        slider({ name: t('Tuning time'), min: 0, max: 1000, step: 10, value: c.timing.tuning_time_ms, unit: 'ms', oninput: (v) => patchConfig({ timing: { tuning_time_ms: v } }) }),
+        slider({ name: t('Hold after a transmission'), min: 0, max: 30000, step: 100, value: c.timing.linger_time_ms, format: (v) => `${(v / 1000).toFixed(1)} s`, oninput: (v) => patchConfig({ timing: { linger_time_ms: v } }) }),
+        h('div.col', { style: { gap: '6px' } },
+          toggle(t('Noise reduction'), c.noise_reduction.enabled, (v) => { patchConfig({ noise_reduction: { enabled: v } }); nr.input.disabled = !v; }, { hint: t('Adaptive filter for weak, noisy voice') }),
+          nr),
+        recencyBoost(c.recency_boost)));
     mount(quick,
       h('div.card-head', h('h2', t('Receiver')), h('span.faint.small', t('Changes apply live'))),
       slider({ name: t('Trigger level'), min: -90, max: 0, step: 1, value: c.trigger_level_dbfs, unit: 'dBFS', oninput: (v) => patchConfig({ trigger_level_dbfs: v }) }),
@@ -327,12 +370,7 @@ export function listenView(root) {
         h('span.small.muted', t('Gain')),
         seg([['manual', t('Manual')], ['auto', t('Auto (hardware)')], ['sw_auto', t('Auto (software)')]], gainMode, (v) => { patchConfig({ device: { gain_mode: v } }); renderQuick(); }),
         gainMode === 'auto' ? h('span.faint.small', t('The tuner sets its own gain. Can overload on very strong stations - try software auto then.')) : gainSlider),
-      slider({ name: t('Tuning time'), min: 0, max: 1000, step: 10, value: c.timing.tuning_time_ms, unit: 'ms', oninput: (v) => patchConfig({ timing: { tuning_time_ms: v } }) }),
-      slider({ name: t('Hold after a transmission'), min: 0, max: 30000, step: 100, value: c.timing.linger_time_ms, format: (v) => `${(v / 1000).toFixed(1)} s`, oninput: (v) => patchConfig({ timing: { linger_time_ms: v } }) }),
-      h('div.col', { style: { gap: '6px' } },
-        toggle(t('Noise reduction'), c.noise_reduction.enabled, (v) => { patchConfig({ noise_reduction: { enabled: v } }); nr.input.disabled = !v; }, { hint: t('Adaptive filter for weak, noisy voice') }),
-        nr),
-      recencyBoost(c.recency_boost));
+      more);
   }
 
   function recencyBoost(rb) {
@@ -386,7 +424,7 @@ export function listenView(root) {
     const patchDevice = (d) => {
       // Another dongle may sit on another antenna - its Bias-T starts off again.
       const patch = { driver: d.driver, device_args: d.args, bias_tee: false };
-      if (d.default_rate_hz && ![2.5e6, 3e6, 6e6, 10e6].includes(c.device.sample_rate_hz)) patch.sample_rate_hz = d.default_rate_hz;
+      if (d.default_rate_hz && (d.family === 'airspyhf' ? c.device.sample_rate_hz > 912e3 : ![2.5e6, 3e6, 6e6, 10e6].includes(c.device.sample_rate_hz))) patch.sample_rate_hz = d.default_rate_hz;
       patchConfig({ device: patch });
       renderDevice();
     };
@@ -398,23 +436,27 @@ export function listenView(root) {
       ? select(myGroup.entries.map((d, i) => [i, methodLabel(d.method)]), myGroup.entries.indexOf(here), (v) => patchDevice(myGroup.entries[+v]))
       : null;
     const bias = biasTeeToggle(c.device.bias_tee, (v) => { patchConfig({ device: { bias_tee: v } }); renderDevice(); });
-    // An RTL-SDR on another computer (rtl_tcp): nothing to detect, so its address is typed here. "host" or "host:port";
-    // kept in device_args as host=...,port=... - and in the list entry, or the next render would not find the device.
-    const netEntry = devices.find((d) => d.driver === 'rtl_tcp');
+    // Network receivers (rtl_tcp and SpyServer): nothing to detect, so their address is typed here.
+    const netEntry = devices.find((d) => d.driver === c.device.driver && isNetwork(d.driver));
     const netArgsOf = (args) => Object.fromEntries((args || '').split(',').filter((kv) => kv.includes('=')).map((kv) => kv.split(/=(.*)/s).slice(0, 2)));
-    const showAddr = (args) => {
+    const showAddr = (driver, args) => {
+      if (driver === 'spyserver') return (args || '').trim();
       const a = netArgsOf(args);
       return a.host ? `${a.host.includes(':') ? `[${a.host}]` : a.host}${a.port && a.port !== '1234' ? ':' + a.port : ''}` : '';
     };
-    // host, host:port, [ipv6]:port or a bare IPv6 address (more than one colon: all of it is the host) -> "host=...,port=..."
-    const parseAddr = (text) => {
-      const raw = text.trim().replace(/^tcp:\/\//, '');
+    const parseAddr = (driver, text) => {
+      const raw = text.trim().replace(/^(tcp|sdr):\/\//, '');
+      if (driver === 'spyserver') return raw;
       const m = raw.match(/^\[(.+)\](?::(\d+))?$/) || (raw.split(':').length > 2 ? [raw, raw] : raw.match(/^(.*?)(?::(\d+))?$/));
       return m && m[1] ? `host=${m[1]},port=${m[2] || 1234}` : '';
     };
-    const addrInput = (args, onset) => h('input', { type: 'text', placeholder: '192.168.1.20:1234', spellcheck: false, autocapitalize: 'off', value: showAddr(args),
-      onchange: (e) => onset(parseAddr(e.target.value)) });
-    const addr = c.device.driver === 'rtl_tcp' ? addrInput(c.device.device_args, (args) => { if (netEntry) netEntry.args = args; patchConfig({ device: { device_args: args } }); }) : null;
+    const addrInput = (driver, args, onset) => h('input', {
+      type: 'text', placeholder: driver === 'spyserver' ? '192.168.1.20:5555' : '192.168.1.20:1234',
+      spellcheck: false, autocapitalize: 'off', value: showAddr(driver, args),
+      onchange: (e) => onset(parseAddr(driver, e.target.value)),
+    });
+    const addrLabel = (driver) => (driver === 'spyserver' ? t('SpyServer address') : t('rtl_tcp address'));
+    const addr = isNetwork(c.device.driver) ? addrInput(c.device.driver, c.device.device_args, (args) => { if (netEntry) netEntry.args = args; patchConfig({ device: { device_args: args } }); }) : null;
     const bw = h('input', { type: 'number', min: 0.25, max: 61.44, step: 0.01, value: (c.device.sample_rate_hz / 1e6).toFixed(2), onchange: (e) => patchConfig({ device: { sample_rate_hz: +e.target.value * 1e6 } }) });
     const ants = knownAntennas();
     const showAnt = supportsAntennaSwitch(c.device.driver) || !!c.device.antenna;
@@ -439,7 +481,7 @@ export function listenView(root) {
       const setMine = (patch) => setExtra(extra.map((e, j) => (j === i ? { ...e, ...patch } : e)));
       const pickGroup = (g) => {
         const d = g.entries.find(usable);
-        setMine({ driver: d.driver, device_args: d.driver === NETWORK ? '' : d.args, bias_tee: false });
+        setMine({ driver: d.driver, device_args: isNetwork(d.driver) ? '' : d.args, bias_tee: false });
       };
       const s = select([...(mine ? [] : [[-1, t('(not connected)')]]), ...options.map((g) => [extraGroups.indexOf(g), stripMethod(g.entries[0].label)])],
         mine ? extraGroups.indexOf(mine) : -1, (v) => pickGroup(extraGroups[+v]));
@@ -447,7 +489,7 @@ export function listenView(root) {
       const xMethod = entries.length > 1
         ? select(entries.map((d, k) => [k, methodLabel(d.method)]), Math.max(0, entries.findIndex((d) => d.driver === x.driver)), (v) => setMine({ driver: entries[+v].driver, device_args: entries[+v].args }))
         : null;
-      const xAddr = x.driver === 'rtl_tcp' ? addrInput(x.device_args, (args) => setMine({ device_args: args })) : null;
+      const xAddr = isNetwork(x.driver) ? addrInput(x.driver, x.device_args, (args) => setMine({ device_args: args })) : null;
       const del = h('button.icon.ghost', { title: t('Remove'), onclick: () => setExtra(extra.filter((_, j) => j !== i)) }, icon('x'));
       const xBias = biasTeeToggle(!!x.bias_tee, (v) => setMine({ bias_tee: v }));
       extraInputs.push(s, ...(xMethod ? [xMethod] : []), ...(xAddr ? [xAddr] : []), del, xBias.querySelector('input'));
@@ -461,7 +503,7 @@ export function listenView(root) {
       const twice = isTwice(c.device, extra, i);
       return h('div.col', { style: { gap: '6px' } }, h('label.field', t('Dongle {n}', { n: i + 2 }), h('div.row', s, del)),
         xMethod ? h('label.field', t('Access method'), xMethod) : null,
-        xAddr ? h('label.field', t('rtl_tcp address'), xAddr) : null,
+        xAddr ? h('label.field', addrLabel(x.driver), xAddr) : null,
         twice ? h('span.small', { style: { color: 'var(--orange)' } }, t('This receiver is already used above - it can only be opened once.')) : null,
         h('label.field', t('Capture width (MHz)'), xWidth), xBias, xRange);
     });
@@ -470,7 +512,7 @@ export function listenView(root) {
         const g = nextGroup(extraGroups, myGroup.group, c.device, extra);
         if (!g) { toast(t('No other SDR device found - plug it in, then reload this page.'), 'bad'); return; }
         const d = g.entries.find(usable);
-        setExtra([...extra, { driver: d.driver, device_args: d.driver === NETWORK ? '' : d.args }]);
+        setExtra([...extra, { driver: d.driver, device_args: isNetwork(d.driver) ? '' : d.args }]);
       },
     }, icon('plus'), t('Scan with another dongle (experimental)'));
     const refreshBtn = h('button.icon.ghost', {
@@ -486,10 +528,12 @@ export function listenView(root) {
       h('div.fields',
         h('label.field', t('Device'), sel),
         methods ? h('label.field', t('Access method'), methods) : null,
-        addr ? h('label.field', t('rtl_tcp address'), addr) : null,
+        addr ? h('label.field', addrLabel(c.device.driver), addr) : null,
         h('label.field', t('Capture width (MHz)'), bw),
         antInput ? h('label.field', t('Antenna input'), antInput) : null),
-      addr ? h('span.faint.small', t('The RTL-SDR on another computer, through its rtl_tcp server (host or host:port, default port 1234). It serves one program at a time, the stream is not encrypted - use it on a trusted network. Retuning takes longer than with a local dongle, so scanning many windows is slower.')) : null,
+      addr ? h('span.faint.small', c.device.driver === 'spyserver'
+        ? t('A remote Airspy, Airspy HF+ or RTL-SDR through SpyServer (host or host:port, default port 5555). Works without local drivers; retuning over the network is slower than with a local dongle.')
+        : t('The RTL-SDR on another computer, through its rtl_tcp server (host or host:port, default port 1234). It serves one program at a time, the stream is not encrypted - use it on a trusted network. Retuning takes longer than with a local dongle, so scanning many windows is slower.')) : null,
       methods ? h('span.faint.small', t('How FalconSDR talks to this receiver. The first choice is the default; the other one is the fallback when it will not open, and a way to compare.')) : null,
       missingReceiverNotice(devices),
       sdrplayNotice(devices),

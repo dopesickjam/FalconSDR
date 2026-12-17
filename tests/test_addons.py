@@ -232,6 +232,35 @@ class HubTest(unittest.TestCase):
         hub = EventHub(folder, keep_days=7)                        # nothing received today
         self.assertEqual([e["summary"] for e in hub.since(0)], ["three days ago", "yesterday"])
 
+    def test_rare_sensor_survives_chatty_neighbour_in_since_and_across_restart(self) -> None:
+        from pathlib import Path
+        from falconsdr.addons.events import EventHub
+        folder = Path(tempfile.mkdtemp(dir=_HOME))
+        hub = EventHub(folder, keep_days=7, ring=30)
+        rare1 = hub.publish("rtl_433", {"kind": "sensor", "model": "WaterMeter", "device_id": "01133593", "channel": None, "fields": {"volume_m3": 0.047}}, "WaterMeter #01133593 (1)")
+        for i in range(40):                                        # evicts rare1 from ring=30
+            hub.publish("rtl_433", {"kind": "sensor", "model": "Neighbour", "device_id": "2198715e", "channel": None, "fields": {"volume_m3": 0.268}}, f"Neighbour {i}")
+        rare2 = hub.publish("rtl_433", {"kind": "sensor", "model": "WaterMeter", "device_id": "01133593", "channel": None, "fields": {"volume_m3": 0.051}}, "WaterMeter #01133593 (2)")
+        for i in range(15):                                        # overflows limit=10
+            hub.publish("rtl_433", {"kind": "sensor", "model": "Neighbour", "device_id": "2198715e", "channel": None, "fields": {"volume_m3": 0.268}}, f"Neighbour b{i}")
+        got = hub.since(0, limit=10)
+        rare_ids = [e["id"] for e in got if e.get("device_id") == "01133593"]
+        self.assertEqual(rare_ids, [rare1["id"], rare2["id"]])
+        self.assertEqual(len(hub.since(got[-1]["id"], limit=10)), 0)
+        reloaded = EventHub(folder, keep_days=7, ring=30)          # both readings survive restart without duplication
+        got2 = reloaded.since(0, limit=10)
+        rare_vals = [e["fields"]["volume_m3"] for e in got2 if e.get("device_id") == "01133593"]
+        self.assertEqual(rare_vals, [0.047, 0.051])
+        # LRU cap prevents unbounded RAM / since(0) growth from passing one-off sensors (e.g. TPMS).
+        from unittest import mock
+        from falconsdr.addons import events as ev_mod
+        with mock.patch.object(ev_mod, "_MAX_TRACKED_SENSORS", 4):
+            capped = EventHub(None, keep_days=7, ring=10)
+            for i in range(10):
+                capped.publish("rtl_433", {"kind": "sensor", "model": "TPMS", "device_id": f"car{i}", "channel": None, "fields": {}}, f"car{i}")
+            self.assertEqual(len(capped._sensor_history), 4)
+            self.assertEqual([k[2] for k in capped._sensor_history], ["car6", "car7", "car8", "car9"])
+
 
 class ManagerTest(unittest.TestCase):
     def _manager(self):
@@ -265,7 +294,9 @@ class ManagerTest(unittest.TestCase):
         import sys
         m.configure("rtl_433", {"path": sys.executable})           # any existing file: only the receiver is checked now
         with self.assertRaises(RuntimeError):
-            m.start_external("rtl_433", {"driver": "hackrf", "device_args": ""})
+            m.start_external("rtl_433", {"driver": "simulated", "device_args": ""})
+        spec, _ = m._runner_spec("rtl_433", sys.executable, {"driver": "hackrf_native", "device_args": ""})
+        self.assertTrue(callable(spec))                            # non-RTL-SDR receivers run through the IQ pipe runner
 
     def test_the_command_line_names_the_dongle_and_the_channels(self) -> None:
         m = self._manager()
@@ -673,14 +704,41 @@ class OptionsTest(unittest.TestCase):
     def test_rtl_433_flags_follow_the_settings(self) -> None:
         m = self._manager()
         argv, _ = m._argv("rtl_433", "/x/rtl_433", {"driver": "auto", "device_args": ""})
-        self.assertEqual(argv, ["/x/rtl_433", "-F", "json", "-F", "log", "-f", "433.92M"])           # the defaults
+        self.assertEqual(argv, ["/x/rtl_433", "-F", "json", "-F", "log", "-f", "433.92M", "-Y", "autolevel", "-Y", "magest"])
         m.configure("rtl_433", {"options": {"band": "433+868", "hop_s": 45, "gain": "28,5", "ppm": -3, "units": "si"}})
         argv, _ = m._argv("rtl_433", "/x/rtl_433", {"driver": "auto", "device_args": ""})
-        self.assertEqual(argv[5:], ["-f", "433.92M", "-f", "868.3M", "-H", "45", "-g", "28.5", "-p", "-3", "-C", "si"])
-        m.configure("rtl_433", {"options": {"band": "custom", "custom_mhz": "868,95 915"}})
+        self.assertEqual(argv[5:], ["-f", "433.92M", "-f", "868.3M", "-H", "45", "-g", "28.5", "-p", "-3", "-C", "si", "-Y", "autolevel", "-Y", "magest"])
+        m.configure("rtl_433", {"extra_args": "-Y classic"})
+        argv, _ = m._argv("rtl_433", "/x/rtl_433", {"driver": "auto", "device_args": ""})
+        self.assertNotIn("autolevel", argv)
+        self.assertEqual(argv[-2:], ["-Y", "classic"])
+        m.configure("rtl_433", {"extra_args": "-Yclassic"})
+        argv, _ = m._argv("rtl_433", "/x/rtl_433", {"driver": "auto", "device_args": ""})
+        self.assertNotIn("autolevel", argv)
+        # Mux runner path also gets -Y autolevel -Y magest by default and respects -Yclassic.
+        m.configure("rtl_433", {"extra_args": "", "options": {"bands": ["wmbus", "868"]}})
+        factory, _ = m._runner_spec("rtl_433", "/x/rtl_433", {"driver": "auto", "device_args": ""})
+        mux = factory(lambda *_a: None, lambda *_a: None)
+        self.assertIn("autolevel", mux._child_flags)
+        self.assertIn("magest", mux._child_flags)
+        m.configure("rtl_433", {"extra_args": "-Yclassic"})
+        factory2, _ = m._runner_spec("rtl_433", "/x/rtl_433", {"driver": "auto", "device_args": ""})
+        self.assertNotIn("autolevel", factory2(lambda *_a: None, lambda *_a: None)._child_flags)
+        m.configure("rtl_433", {"extra_args": "", "options": {"band": "custom", "custom_mhz": "868,95 915"}})
         argv, _ = m._argv("rtl_433", "/x/rtl_433", {"driver": "auto", "device_args": ""})
         self.assertIn("868.95M", argv)
         self.assertEqual(argv.count("-f"), 2)
+
+    def test_live_tuning_keeps_started_frequencies_when_bands_change_mid_run(self) -> None:
+        m = self._manager()
+        m.configure("rtl_433", {"options": {"bands": ["wmbus"]}})
+        with m._lock:
+            m._runs["rtl_433"] = {"runner": None, "since": 100.0, "cancelled": False, "timer": None,
+                                  "freqs_hz": [868_950_000], "hop_s": 29}
+        m.configure("rtl_433", {"options": {"bands": ["wmbus", "868"]}})
+        lt = m.live_tuning("rtl_433")
+        self.assertEqual(lt["active_freqs_hz"], [868_950_000])
+        self.assertEqual(lt["all_freqs_hz"], [868_950_000])
 
     def test_vdl2_gets_gain_and_correction_before_the_channels(self) -> None:
         m = self._manager()
@@ -974,9 +1032,10 @@ class NotifyTest(unittest.TestCase):
         sent = []
         import threading
         done = threading.Event()
-        def sender(channel, title, message, payload):
+        def sender(channel, title, message, payload, extras=None):
             sent.append((channel["name"], title, message))
             done.set()
+            return ""
         return cfg, Notifier(cfg, sender=sender), sent, done
 
     def test_a_match_is_sent_once_per_cooldown_and_per_device(self) -> None:
@@ -1016,10 +1075,12 @@ class NotifyTest(unittest.TestCase):
         n = Notifier(cfg, sender=lambda *a: None)
         for _ in range(8):                                                  # eight transmissions in a few seconds
             n.on_recording(121_500_000, "", "/x.wav")
+        n.settle()
         self.assertEqual(len(n.since(0)), 1)
         for key in list(n._cooldown):                                       # the quiet period passes
             n._cooldown[key] -= MIN_COOLDOWN_S + 1
         n.on_recording(121_500_000, "", "/x.wav")
+        n.settle()
         items = n.since(0)
         self.assertEqual(len(items), 2)
         self.assertIn("+7 ", items[1]["message"])             # in whichever language is set
@@ -1034,6 +1095,31 @@ class NotifyTest(unittest.TestCase):
         own = webhook_body("http://192.168.1.5:8123/hook", "Alert", "m", {"rule": "x"})
         self.assertEqual((own["title"], own["rule"]), ("Alert", "x"))
         self.assertIn("title", webhook_body("https://discord.com.evil.example/api/webhooks/1/a", "t", "m", {}))   # not Discord
+        self.assertIn("text", webhook_body("https://chat.example.org/hooks/x", "t", "m", {}, {"format": "slack"}))   # Mattermost etc.
+        self.assertIn("title", webhook_body("https://hooks.slack.com/services/x", "t", "m", {}, {"format": "falconsdr"}))
+        card = webhook_body("https://x.example/wf", "Alert", "m", {}, {"format": "teams"})["attachments"][0]
+        self.assertEqual((card["contentType"], card["content"]["body"][1]["text"]), ("application/vnd.microsoft.card.adaptive", "m"))
+
+    def test_pagerduty_channel(self) -> None:
+        from falconsdr.notifier import PAGERDUTY_URL, clean_channel, webhook_body
+        with self.assertRaises(ValueError):
+            clean_channel({"type": "webhook", "settings": {"format": "pagerduty"}})            # no integration key
+        c = clean_channel({"type": "webhook", "settings": {"format": "pagerduty", "secret": "R0UT", "severity": "bogus"}})
+        self.assertEqual((c["settings"]["url"], c["settings"]["severity"]), (PAGERDUTY_URL, "warning"))
+        body = webhook_body(c["settings"]["url"], "Fuel", "SP-LWA", {"rule": "r", "source": "message", "event": {"x": 1}}, c["settings"])
+        self.assertEqual((body["routing_key"], body["event_action"], body["payload"]["summary"], body["payload"]["severity"]),
+                         ("R0UT", "trigger", "Fuel: SP-LWA", "warning"))
+        self.assertEqual(webhook_body("u", "t", "m", {"source": "test"}, c["settings"])["payload"]["severity"], "info")
+
+    def test_json_template_is_checked_and_filled_safely(self) -> None:
+        from falconsdr.notifier import clean_channel, webhook_body
+        for bad in ("", "{not json", '{"a": "{{nope}}"}'):
+            with self.assertRaises(ValueError, msg=bad):
+                clean_channel({"type": "webhook", "settings": {"url": "http://h/x", "format": "template", "template": bad}})
+        s = clean_channel({"type": "webhook", "settings": {"url": "http://h/x", "format": "template", "secret": "K",
+                           "template": '{"t": "{{title}}: {{message}}", "f": "{{frequency_mhz}}", "e": "{{event}}", "k": ["{{ secret }}"]}'}})["settings"]
+        body = webhook_body("http://h/x", 'A "quote" }', "{{secret}}", {"rule": "r", "source": "recording", "event": {"freq_hz": 121_500_000}}, s)
+        self.assertEqual(body, {"t": 'A "quote" }: {{secret}}', "f": 121.5, "e": {"freq_hz": 121_500_000}, "k": ["K"]})   # a message never expands a field
 
     def test_channels_are_checked_and_secrets_stay_masked(self) -> None:
         from falconsdr.notifier import MASK, clean_channel, mask
@@ -1047,6 +1133,9 @@ class NotifyTest(unittest.TestCase):
         again = clean_channel({**shown}, saved)                            # the browser sends the mask back unchanged
         self.assertEqual(again["settings"]["token"], "123:ABC")
         self.assertEqual(clean_channel({**shown, "settings": {**shown["settings"], "token": "999:NEW"}}, saved)["settings"]["token"], "999:NEW")
+        pd = clean_channel({"type": "webhook", "settings": {"format": "pagerduty", "secret": "R0UT"}})
+        self.assertEqual(mask([pd])[0]["settings"]["secret"], MASK)
+        self.assertEqual(clean_channel(mask([pd])[0], pd)["settings"]["secret"], "R0UT")
 
     def test_the_http_channels_post_what_the_service_expects(self) -> None:
         import json
@@ -1073,6 +1162,153 @@ class NotifyTest(unittest.TestCase):
         self.assertEqual((p1, b1["topic"], b1["message"], h1["Authorization"]), ("/", "falcon", "Zażółć gęślą", "Bearer tk"))
         self.assertEqual((p2, b2["chat_id"], b2["text"]), ("/bot1:AB/sendMessage", "42", "T\nM"))
         self.assertEqual((p3, b3["rule"], h3["X-Key"]), ("/hook", "r", "s3"))
+
+    def test_rules_of_older_versions_and_typed_frequencies(self) -> None:
+        from falconsdr.notifier import matches, mhz, parse_freqs
+        old = self._rule(name="Odczyt czujnika przekracza wartość (ustaw ją poniżej)", freq_mhz=121.5)
+        self.assertEqual((old["name"], old["freqs"], old["delivery"], old["importance"]), ("Odczyt czujnika przekracza wartość", [121.5], "now", "normal"))
+        self.assertEqual(self._rule(name="Activity (set it below)")["name"], "Activity")
+        self.assertEqual(parse_freqs("121,5; 126.8, 130.875"), [121.5, 126.8, 130.875])
+        self.assertEqual((mhz(121_500_000), mhz(118_008_300)), ("121.500", "118.0083"))
+        r = self._rule(source="recording", freqs=[121.5], folder="TWR")
+        folders = {"TWR": [126_800_000]}
+        self.assertTrue(matches(r, "recording", {"freq_hz": 126_801_000}, folders=folders))      # a folder's channel
+        self.assertTrue(matches(r, "recording", {"freq_hz": 121_500_000}, folders=folders))      # or a listed frequency
+        self.assertFalse(matches(r, "recording", {"freq_hz": 130_000_000}, folders=folders))
+        disk = self._rule(source="system", event="disk_low", disk_gb=5)
+        self.assertTrue(matches(disk, "system", {"event": "disk_low", "free_gb": 3}))
+        self.assertFalse(matches(disk, "system", {"event": "disk_low", "free_gb": 30}))
+        lost = self._rule(source="system", event="receiver_lost")
+        self.assertTrue(matches(lost, "system", {"event": "receiver_back"}))
+        self.assertFalse(matches({**lost, "also_back": False}, "system", {"event": "receiver_back"}))
+
+    def _live(self, rules, **kw):
+        from falconsdr.config import AppConfig
+        from falconsdr.notifier import Notifier, clean_channel
+        cfg = AppConfig()
+        cfg.notify.enabled = True
+        cfg.notify.channels = [clean_channel({"id": "c1", "type": "webhook", "name": "hook", "settings": {"url": "http://127.0.0.1:9/x"}})]
+        cfg.notify.rules = rules
+        sent = []
+        return cfg, Notifier(cfg, sender=lambda c, title, msg, payload, extras=None: sent.append((title, msg, extras)) or "", **kw), sent
+
+    def test_speech_filter_and_waiting_for_the_transcript(self) -> None:
+        import time
+        info = {"/a.wav": {"duration": 6.0, "speech": 0.9}, "/noise.wav": {"duration": 9.0, "speech": 0.1}}
+        rule = self._rule(id="r1", name="Speech", source="recording", speech_only=True, transcript_wait_s=60, attach_audio=True)
+        cfg, n, sent = self._live([rule], recording_info=lambda path, measure: info.get(path, {}), transcriber_ready=lambda: True)
+        n.on_recording(121_500_000, "TWR", "/noise.wav", "noise.wav")
+        n.on_recording(121_500_000, "TWR", "/a.wav", "a.wav")
+        n.settle()
+        self.assertEqual(n.since(0), [])                                   # noise dropped, speech waits for its transcript
+        n.on_transcript(121_500_000, "LOT123 cleared to land", "/a.wav", "a.wav", "ok", "TWR")
+        time.sleep(0.2)
+        [item] = n.since(0)
+        self.assertIn("TWR · 121.500 MHz · 6 s", item["message"])
+        self.assertIn("LOT123 cleared to land", item["message"])
+        self.assertTrue(item["audio"])
+        self.assertEqual(sent[0][2]["audio"], "/a.wav")
+        n._cooldown.clear()                                                # the quiet period passes
+        n.on_recording(121_500_000, "TWR", "/a.wav", "b.wav")              # a transcript that never comes: sent when the wait ends
+        n.settle()
+        for waits in n._pending.values():
+            waits[0] = (*waits[0][:4], 0.0)
+        n._expire_waits(time.monotonic())
+        self.assertEqual(len(n.since(0)), 2)
+        from falconsdr.i18n import tr
+        self.assertIn(tr("(no transcript in time)"), n.since(0)[-1]["message"])
+        n._cooldown.clear()                                                # Whisper answered "no speech": not "late"
+        n.on_recording(121_500_000, "TWR", "/a.wav", "c.wav")
+        n.settle()
+        n.on_transcript(121_500_000, "", "/a.wav", "c.wav", "no_speech", "TWR")
+        self.assertNotIn(tr("(no transcript in time)"), n.since(0)[-1]["message"])
+
+    def test_quiet_hours_importance_and_summaries(self) -> None:
+        import time
+        from datetime import datetime
+        from falconsdr.notifier import in_quiet_hours
+        night = {"quiet": True, "quiet_from": "22:00", "quiet_to": "07:00", "quiet_mode": "skip"}
+        self.assertTrue(in_quiet_hours(night, datetime(2026, 1, 1, 23, 30)))
+        self.assertTrue(in_quiet_hours(night, datetime(2026, 1, 1, 6, 59)))
+        self.assertFalse(in_quiet_hours(night, datetime(2026, 1, 1, 7, 0)))
+        normal, high = self._rule(id="n", name="N", text_any="fuel"), self._rule(id="h", name="H", text_any="mayday", importance="high")
+        cfg, n, sent = self._live([normal, high])
+        cfg.notify.options = {**night, "quiet_from": "00:00", "quiet_to": "23:59"}
+        n.on_message({"addon": "acars", "text": "FUEL LOW", "summary": "a"})
+        n.on_message({"addon": "acars", "text": "MAYDAY", "summary": "b"})
+        time.sleep(0.2)
+        self.assertEqual([i["quiet"] for i in n.since(0)], [True, False])    # only the important one leaves the app
+        self.assertEqual([s[0] for s in sent], ["H"])
+        self.assertEqual(n.counts()["n"], {"matched": 1, "sent": 0})       # kept in the app is not "sent"
+        disk = self._rule(id="disk", name="Disk", source="system", event="disk_low", cooldown_s=3600)
+        cfg.notify.rules, cfg.notify.options = [disk], {}
+        for _minute in range(3):                                           # checked every minute while the disk stays low
+            n._dispatch("system", {"event": "disk_low", "free_gb": 1.0, "name": "disk"})
+        self.assertEqual(n.counts()["disk"], {"matched": 1, "sent": 1})
+        cfg.notify.options = {}
+        daily = self._rule(id="d", name="Activity", source="recording", delivery="daily")
+        cfg.notify.rules = [daily]
+        for f in (121_500_000, 121_500_000, 126_800_000):
+            n.on_recording(f, "", "/x.wav", "x.wav")
+        n.settle()
+        self.assertEqual(len(n.since(0)), 3)                                # counted, not sent one by one
+        self.assertTrue(n._flush_digest("daily", "Daily summary"))
+        time.sleep(0.2)
+        self.assertIn("Activity: 3× - 121.500 MHz ×2, 126.800 MHz", n.since(0)[-1]["message"])
+        self.assertIn("121.500 MHz ×2", sent[-1][2]["text"])
+
+    def test_a_long_recording_is_never_read_to_be_attached(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from falconsdr.notifier import TooLarge, audio_file
+        with tempfile.TemporaryDirectory() as d:
+            big = Path(d) / "2026-12-07_121500.wav"
+            with open(big, "wb") as f:
+                f.truncate(200 << 20)                                      # sparse: 200 MB on paper, nothing on disk
+            with mock.patch.object(Path, "read_bytes", side_effect=AssertionError("read whole")), \
+                    mock.patch("falconsdr.audio_transcode.ffmpeg_exe", return_value=None), \
+                    mock.patch("subprocess.run", side_effect=AssertionError("transcoded")):
+                with self.assertRaises(TooLarge):
+                    audio_file(str(big), want_mp3=True, limit=50 << 20)
+
+    def test_a_refused_recording_still_sends_the_text(self) -> None:
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from falconsdr.notifier import _test_tone, clean_channel, send
+        got = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                got.append((self.path, self.headers["Content-Type"], body))
+                refuse = self.path.endswith("sendAudio") or self.path.endswith("sendDocument")
+                self.send_response(413 if refuse else 200); self.end_headers(); self.wfile.write(b"too big" if refuse else b"{}")
+            def log_message(self, *a): pass
+        srv = HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            ch = clean_channel({"type": "telegram", "settings": {"token": "1:AB", "chat_id": "42", "api_base": f"http://127.0.0.1:{srv.server_address[1]}"}})
+            note = send(ch, "T", "M", {}, {"audio": ("x.wav", _test_tone()), "link": "http://h:8765/#/recordings?play=a", "link_label": "Listen", "silent": True})
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        (p1, t1, b1), (p2, _t2, b2) = got
+        self.assertTrue(t1.startswith("multipart/form-data") and b'name="chat_id"' in b1)
+        self.assertIn("413", note)                                          # said in the results, the text went anyway
+        text = json.loads(b2)
+        self.assertEqual((p2, text["disable_notification"]), ("/bot1:AB/sendMessage", True))
+        self.assertIn("Listen: http://h:8765/#/recordings?play=a", text["text"])
+
+    def test_trying_a_rule_on_the_past(self) -> None:
+        from falconsdr.notifier import preview
+        rule = self._rule(source="recording", freqs=[121.5], speech_only=True, cooldown_s=300)
+        history = [(t, {"freq_hz": 121_500_000, "speech": s, "summary": "121.500 MHz", "rel": f"{t}.wav"})
+                   for t, s in ((0, 0.9), (60, 0.9), (120, 0.1), (400, 0.8))]
+        p = preview(rule, history)
+        self.assertEqual((p["matched"], p["sent"]), (3, 2))                 # noise out; the second one inside the cooldown
+        self.assertEqual(p["examples"][0]["rel"], "400.wav")
 
     def test_mqtt_publish_speaks_enough_of_the_protocol(self) -> None:
         import socket
@@ -1183,6 +1419,49 @@ class SensorCatalogTest(unittest.TestCase):
         event, _ = self._parse({"model": "X", "id": 1, "temperature_C": 1, "flags": 3, "unknown1": 5, "raw": "ff", "counter": 7})
         self.assertEqual(sorted(event["fields"]), ["id", "temperature_C"])
 
+    def test_wireless_mbus_encrypted_and_unencrypted_meters(self) -> None:
+        # Proprietary/encrypted wM-Bus frame (CI 0xA2 = 162, Diehl/Sappel Heat meter): bogus DIF/VIF parses must be dropped.
+        raw_enc = {
+            "model": "Wireless-MBus", "M": "SAP", "id": 21987164, "type_string": "Heat",
+            "C": 68, "data_length": 26, "CI": 162, "AC": 0, "ST": 0, "CW": 0,
+            "max_volume_flow_min_0": "0.030 m3/min", "inst_temperature_return_1": "5021987.100 C",
+            "inst_ontime_h_0": "-770506722.000 hours", "err_mass_flow_0": "8199422336612.700 kkg/h",
+        }
+        ev, summary = self._parse(raw_enc)
+        self.assertEqual(ev["category"], "meter")
+        self.assertEqual(ev["readings"], [])
+        self.assertEqual([(s["key"], s["value"]) for s in ev["status"]],
+                         [("meter_type", "Heat"), ("manufacturer", "Diehl/Sappel"), ("encryption", "proprietary")])
+        self.assertIn("Diehl/Sappel", summary)
+        self.assertIn("Heat", summary)
+        # Standard unencrypted wM-Bus frame (CI 0x7A = 122, CW 0): real readings are parsed and units normalised.
+        raw_clear = {
+            "model": "Wireless-MBus", "M": "APA", "id": 998877, "type_string": "Cold Water",
+            "C": 68, "CI": 0x7A, "CW": 0,
+            "inst_volume_m3_0": "123.450 m3", "inst_temperature_flow_0": "14.200 C",
+        }
+        ev2, summary2 = self._parse(raw_clear)
+        self.assertEqual(ev2["category"], "meter")
+        by_label = {r["label"]: (r["value"], r["unit"]) for r in ev2["readings"]}
+        self.assertEqual(by_label["Meter volume"], (123.45, "m³"))
+        self.assertEqual(by_label["Flow temperature"], (14.2, "°C"))
+        self.assertEqual([(s["key"], s["value"]) for s in ev2["status"]],
+                         [("meter_type", "Cold Water"), ("manufacturer", "Apator")])
+        self.assertIn("123.45 m³", summary2)
+
+    def test_generic_unknown_sensors_format_automatically(self) -> None:
+        # Unknown model using rtl_433's _<unit> naming convention and string "value unit" fields.
+        ev, summary = self._parse({"model": "BrandNew-Probe", "id": 12, "pool_temp_C": 26.4, "pump_power_W": 180, "filter_bar": "1.25 bar"})
+        by_key = {r["key"]: (r["label"], r["value"], r["unit"]) for r in ev["readings"]}
+        self.assertEqual(by_key["pool_temp_C"], ("Pool temp", 26.4, "°C"))
+        self.assertEqual(by_key["pump_power_W"], ("Pump power", 180, "W"))
+        self.assertEqual(by_key["filter_bar"], ("Filter bar", 1.25, "bar"))
+        self.assertIn("26.4 °C", summary)
+        # Unknown model with only a plain unitless numeric field still produces a reading.
+        ev_plain, _ = self._parse({"model": "CustomCounter", "id": 3, "total_pulses": 42})
+        self.assertEqual(ev_plain["readings"][0]["label"], "Total pulses")
+        self.assertEqual(ev_plain["readings"][0]["value"], 42)
+
 
 class Rtl433OptionsTest(unittest.TestCase):
     def test_sample_rate_wm_bus_and_extra_decoders(self) -> None:
@@ -1204,6 +1483,174 @@ class Rtl433OptionsTest(unittest.TestCase):
         self.assertEqual([argv[i + 1] for i, a in enumerate(argv) if a == "-R"], ["1", "2", "3"])             # the defaults plus the extra
         with self.assertRaises(ValueError):
             m.configure("rtl_433", {"options": {"sample_rate": "7k"}})
+        # Multi-band selection: 868.3 + wM-Bus hops between both and widens capture automatically.
+        m.configure("rtl_433", {"options": {"bands": ["868", "wmbus"], "sample_rate": "", "custom_mhz": "", "extra_decoders": []}})
+        argv, _ = m._argv("rtl_433", "/x/rtl_433", dev)
+        self.assertEqual(argv[argv.index("-f"):argv.index("-f") + 8], ["-f", "868.3M", "-f", "868.95M", "-H", "30", "-s", "1200k"])
+        # Preset bands plus an extra custom frequency combine cleanly.
+        m.configure("rtl_433", {"options": {"bands": ["433", "868"], "custom_mhz": "868.95"}})
+        argv, _ = m._argv("rtl_433", "/x/rtl_433", dev)
+        self.assertEqual([argv[i + 1] for i, a in enumerate(argv) if a == "-f"], ["433.92M", "868.3M", "868.95M"])
+        self.assertEqual(argv[argv.index("-s") + 1], "1200k")
+        with self.assertRaises(ValueError):
+            m.configure("rtl_433", {"options": {"bands": ["nope"]}})
+
+    def test_rtl433_mux_window_planning_selection_and_ddc_isolation(self) -> None:
+        from falconsdr.addons import manager as mgr
+        from falconsdr.addons.rtl433_mux import ChannelDDC, channel_decimation, plan_rtl433_windows, should_use_mux
+        from falconsdr.config import AppConfig
+
+        # Single frequency or all-distant frequencies stay on direct rtl_433 (zero extra CPU).
+        self.assertFalse(should_use_mux([433.92]))
+        self.assertFalse(should_use_mux([868.95]))
+        self.assertFalse(should_use_mux([433.92, 868.95]))
+        # Nearby 868.3 + 868.95 share one window -> simultaneous DDC without hopping.
+        self.assertTrue(should_use_mux([868.3, 868.95]))
+        wins = plan_rtl433_windows([868.3, 868.95])
+        self.assertEqual(len(wins), 1)
+        self.assertEqual(wins[0].center_hz, 868_625_000)
+        self.assertEqual(wins[0].freqs_hz, (868_300_000, 868_950_000))
+        # Adding distant 433.92 makes 2 windows: 433.92 alone + simultaneous [868.3, 868.95].
+        wins3 = plan_rtl433_windows([433.92, 868.3, 868.95])
+        self.assertEqual([w.freqs_hz for w in wins3], [(433_920_000,), (868_300_000, 868_950_000)])
+        self.assertEqual(channel_decimation(868_950_000, 2_400_000), (2, 1_200_000))
+        self.assertEqual(channel_decimation(433_920_000, 2_400_000), (8, 300_000))
+
+        # Manager picks direct argv vs mux runner factory accordingly.
+        m = mgr.AddonManager(AppConfig())
+        dev = {"driver": "auto", "device_args": ""}
+        m.configure("rtl_433", {"options": {"bands": ["433", "wmbus"]}})
+        spec_far, _ = m._runner_spec("rtl_433", "/x/rtl_433", dev)
+        self.assertIsInstance(spec_far, list)
+        m.configure("rtl_433", {"options": {"bands": ["868", "wmbus"]}})
+        spec_near, _ = m._runner_spec("rtl_433", "/x/rtl_433", dev)
+        self.assertTrue(callable(spec_near))
+
+        # DDC isolation: tone at -325 kHz (868.3) vs +325 kHz (868.95) across two chunks (continuous phase).
+        fs = 2_400_000
+        n = 4096
+        t = np.arange(2 * n, dtype=np.float64) / fs
+        sig_8683 = (0.5 * np.exp(1j * 2 * np.pi * (-325_000.0) * t)).astype(np.complex64)
+        sig_86895 = (0.5 * np.exp(1j * 2 * np.pi * (+325_000.0) * t)).astype(np.complex64)
+        ddc_a = ChannelDDC(868_300_000, 868_625_000, fs, decim=2, neighbor_gap_hz=650_000)
+        ddc_b = ChannelDDC(868_950_000, 868_625_000, fs, decim=2, neighbor_gap_hz=650_000)
+        # Feed sig_8683 (only 868.3 active) split into two blocks -> a keeps it, b rejects it by > 45 dB.
+        out_a = np.concatenate([ddc_a.process(sig_8683[:n]), ddc_a.process(sig_8683[n:])])[200:]
+        out_b = np.concatenate([ddc_b.process(sig_8683[:n]), ddc_b.process(sig_8683[n:])])[200:]
+        pwr_a = float(np.mean(np.abs(out_a) ** 2))
+        pwr_b = float(np.mean(np.abs(out_b) ** 2))
+        self.assertGreater(10 * np.log10(pwr_a / max(pwr_b, 1e-12)), 45.0)
+        # Feed sig_86895 -> b keeps it, CS16 output has exact expected byte length.
+        ddc_b.reset()
+        raw = ddc_b.process_cs16(sig_86895[:n])
+        self.assertEqual(len(raw), (n // 2) * 4)
+
+        # live_tuning reports both simultaneous channels in mux mode and exact tuned freq in direct hopping mode.
+        from types import SimpleNamespace
+        mux_runner = spec_near(lambda *a: None, lambda c: None)
+        m._runs["rtl_433"] = {"runner": mux_runner, "since": 0.0, "cancelled": False, "timer": None}
+        lt = m.live_tuning("rtl_433")
+        self.assertEqual(lt["active_freqs_hz"], [868_300_000, 868_950_000])
+        self.assertEqual(lt["center_hz"], 868_625_000)
+        self.assertEqual(lt["window_count"], 1)
+        m.configure("rtl_433", {"options": {"bands": ["433", "wmbus"]}})
+        fake_direct = SimpleNamespace(stderr_lines=lambda: ["Tuned to 868.950MHz."])
+        m._runs["rtl_433"] = {"runner": fake_direct, "since": 0.0, "cancelled": False, "timer": None}
+        lt2 = m.live_tuning("rtl_433")
+        self.assertEqual(lt2["active_freqs_hz"], [868_950_000])
+        self.assertEqual((lt2["window_index"], lt2["window_count"]), (1, 2))
+        m._runs.clear()
+
+    def test_wmbusmeters_options_argv_and_parser(self) -> None:
+        import json
+        import sys
+        from falconsdr.addons import external, manager as mgr
+        from falconsdr.config import AppConfig
+        m = mgr.AddonManager(AppConfig())
+        m.configure("rtl_433", {"path": sys.executable})
+        dev = {"driver": "rtlsdr_native", "device_args": "serial=00000001"}
+        with self.assertRaises(RuntimeError):
+            m._argv("wmbusmeters", "/usr/local/bin/wmbusmeters", dev)            # requires at least one meter
+        m.configure("wmbusmeters", {"options": {"meters": [{"name": "Wodomierz", "id": "2198715E", "driver": "auto", "key": "NOKEY"}], "gain": 30}})
+        argv, parse = m._argv("wmbusmeters", "/usr/local/bin/wmbusmeters", dev)
+        self.assertEqual(argv[:4], ["/usr/local/bin/wmbusmeters", "--format=json", "--silent", "--nodeviceexit"])
+        self.assertIn("rtl433:CMD(", argv[4])
+        self.assertIn("-F csv -f 868.95M -s 1200k -R 104 -d :00000001 -g 30 -Y autolevel -Y magest", argv[4])
+        self.assertEqual(argv[-4:], ["Wodomierz", "auto", "2198715e", "NOKEY"])
+        # AES keys are masked in status(), preserved when the masked sentinel is echoed back, and reject wildcards/duplicates.
+        aes = "0123456789abcdef0123456789abcdef"
+        m.configure("wmbusmeters", {"options": {"meters": [{"name": "Wodomierz", "id": "2198715E", "driver": "apator162", "key": aes.upper()}]}})
+        wmb_status = next(a for a in m.status() if a["id"] == "wmbusmeters")
+        self.assertEqual(wmb_status["options"]["meters"][0]["key"], mgr.METER_KEY_MASK)
+        self.assertTrue(wmb_status["options"]["meters"][0]["key_set"])
+        m.configure("wmbusmeters", {"options": {"meters": [{"name": "Wodomierz dom", "id": "2198715e", "driver": "apator162", "key": mgr.METER_KEY_MASK}]}})
+        argv2, _ = m._argv("wmbusmeters", "/usr/local/bin/wmbusmeters", dev)
+        self.assertEqual(argv2[-4:], ["Wodomierz dom", "apator162", "2198715e", aes])
+        for bad in (
+            {"meters": [{"id": "zz"}]},
+            {"meters": [{"id": "*"}]},
+            {"meters": [{"id": "2198715e", "driver": "-bad"}]},
+            {"meters": [{"id": "2198715e", "key": "1234"}]},
+            {"meters": [{"id": "deadbeef", "key": mgr.METER_KEY_MASK}]},
+            {"meters": [{"id": "2198715e"}, {"id": "2198715E"}]},
+        ):
+            with self.assertRaises(ValueError, msg=bad):
+                m.configure("wmbusmeters", {"options": bad})
+        # Leading '-' in meter names is stripped so wmbusmeters never treats it as a CLI flag.
+        m.configure("wmbusmeters", {"options": {"meters": [{"name": "--Wodomierz", "id": "2198715e", "driver": "apator162", "key": mgr.METER_KEY_MASK}]}})
+        self.assertEqual(m._config.addons.options["wmbusmeters"]["meters"][0]["name"], "Wodomierz")
+        # decode_wmbus_telegram passes --useconfig= and never exposes the AES key on argv.
+        seen_argv = []
+        class _FakeRes:
+            stdout = ""
+        def _fake_run(cmd, **_kw):
+            seen_argv.append(list(cmd))
+            return _FakeRes()
+        from unittest import mock as _mock
+        with _mock.patch("subprocess.run", side_effect=_fake_run):
+            external.decode_wmbus_telegram("/usr/local/bin/wmbusmeters", "1744304c5e7198215004a2711e0013d26cb510f968e0e9a8f640cc62",
+                                           {"name": "Wodomierz", "id": "2198715e", "driver": "auto", "key": aes})
+        self.assertEqual(len(seen_argv), 1)
+        self.assertTrue(any(a.startswith("--useconfig=") for a in seen_argv[0]))
+        self.assertFalse(any(aes in a for a in seen_argv[0]))
+        line = json.dumps({
+            "_": "telegram", "media": "water", "driver": "izarv2", "name": "Wodomierz", "id": "2198715e",
+            "battery_y": 15, "target_m3": 0.101, "target_date": "2026-11-30", "total_m3": 0.268,
+            "prefix": "H26TA", "serial_number": "767710", "status": "OK", "rssi_dbm": 999,
+        })
+        ev, summary = parse(line)
+        self.assertEqual((ev["kind"], ev["model"], ev["device_id"], ev["category"], ev["primary"]),
+                         ("sensor", "Wodomierz", "2198715e", "meter", "total_m3"))
+        by_key = {r["key"]: (r["label"], r["value"], r["unit"]) for r in ev["readings"]}
+        self.assertEqual(by_key["total_m3"], ("Meter total", 0.268, "m³"))
+        self.assertEqual(by_key["target_m3"], ("Previous period", 0.101, "m³"))
+        self.assertEqual(by_key["battery_y"], ("Battery", 15, "yr"))
+        self.assertEqual(ev["fields"]["battery_ok"], 1)
+        self.assertNotIn("rssi_dbm", ev["fields"])
+        self.assertIn("0.268 m³", summary)
+        self.assertIsNone(external.parse_wmbusmeters("not json"))
+        # Inside parse_rtl_433: hex ID extracted from raw wM-Bus bytes matches whitelisted meter, others stay raw/encrypted.
+        self.assertEqual(external._wmbus_hex_id("1744304c5e7198215004a2711e0013d26cb510f968e0e9a8f640cc62"), "2198715e")
+        rtl_line = json.dumps({
+            "model": "Wireless-MBus", "M": "SAP", "id": 21987164, "type_string": "Heat", "CI": 162, "CW": 0,
+            "data": "1744304c5e7198215004a2711e0013d26cb510f968e0e9a8f640cc62",
+        })
+        from unittest import mock
+        with mock.patch.object(external, "decode_wmbus_telegram", return_value=(ev, summary)) as dec:
+            got_ev, got_sum = external.parse_rtl_433(
+                rtl_line, wmbus_program="/usr/local/bin/wmbusmeters",
+                wmbus_meters=[{"name": "Wodomierz", "id": "2198715e", "driver": "auto", "key": "NOKEY"}],
+            )
+            dec.assert_called_once()
+            self.assertEqual((got_ev["model"], got_ev["decoder"]), ("Wodomierz", "wmbusmeters"))
+            # An unlisted meter is never passed to wmbusmeters.
+            dec.reset_mock()
+            other_ev, _ = external.parse_rtl_433(
+                rtl_line, wmbus_program="/usr/local/bin/wmbusmeters",
+                wmbus_meters=[{"name": "Other", "id": "deadbeef", "driver": "auto", "key": "NOKEY"}],
+            )
+            dec.assert_not_called()
+            self.assertEqual(other_ev["model"], "Wireless-MBus")
 
     def test_the_protocol_list_is_read_from_the_program(self) -> None:
         import stat
@@ -1219,6 +1666,61 @@ class Rtl433OptionsTest(unittest.TestCase):
         found = external.list_rtl433_protocols(path)
         self.assertEqual([(p["id"], p["default"]) for p in found], [(1, True), (2, True), (3, False)])
 
+    def test_wmbus_driver_list_and_deduplicated_sensor_history_and_meter_stats(self) -> None:
+        import stat
+        import sys
+        from pathlib import Path
+        from falconsdr.addons import external
+        from falconsdr.addons.events import EventHub
+        from falconsdr.addons.stats import StatsStore
+        folder = Path(tempfile.mkdtemp(dir=_HOME))
+        # list_wmbus_drivers parses --listdrivers and skips 'unknown'.
+        if os.name != "nt":
+            fake = folder / "fake_wmbus"
+            fake.write_text(f"#!{sys.executable}\nprint('auto           AutoMeter (c++)')\nprint('unknown        UnknownMeter (c++)')\nprint('apator162      WaterMeter (builtin) APA,05,06')\n", encoding="utf-8")
+            os.chmod(fake, os.stat(fake).st_mode | stat.S_IEXEC)
+            self.assertEqual(external.list_wmbus_drivers(str(fake)), [
+                {"name": "auto", "type": "AutoMeter"},
+                {"name": "apator162", "type": "WaterMeter"},
+            ])
+        # Deduplicated _sensor_history keeps value transitions instead of 20 copies of the latest plateau.
+        hub = EventHub(folder / "events", keep_days=7, ring=15)
+        def meter_ev(name, mid, val):
+            return {"kind": "sensor", "decoder": "wmbusmeters", "model": name, "device_id": mid, "category": "meter",
+                    "primary": "total_m3", "readings": [{"key": "total_m3", "label": "Meter total", "unit": "m³", "value": val}],
+                    "status": [], "fields": {"battery_ok": 1}}
+        for v in (0.100, 0.110, 0.120):
+            hub.publish("rtl_433", meter_ev("Neighbour", "aaaa1111", v), f"Neighbour: {v}")
+        for _ in range(30):
+            hub.publish("rtl_433", meter_ev("Neighbour", "aaaa1111", 0.120), "Neighbour: 0.120")
+        reloaded = EventHub(folder / "events", keep_days=7, ring=15)
+        vals = [e["readings"][0]["value"] for e in reloaded.since(0, limit=10) if e.get("device_id") == "aaaa1111"]
+        self.assertIn(0.100, vals)
+        self.assertIn(0.110, vals)
+        self.assertIn(0.120, vals)
+        # StatsStore tracks vfirst/vlast/vdelta/changes/interval_s/series across hours.
+        st = StatsStore(folder / "stats")
+        t0 = 1_800_000_000.0
+        for i, v in enumerate((0.047, 0.049, 0.051)):
+            st.record({"addon": "rtl_433", **meter_ev("MyWater", "01133593", v), "ts": t0 + i * 3600})
+        for i in range(10):
+            st.record({"addon": "rtl_433", **meter_ev("Neighbour", "aaaa1111", 0.268), "ts": t0 + i * 8})
+        sensors = {s["device"]: s for s in st.snapshot(0, now=t0 + 10000)["addons"]["rtl_433"]["sensors"]}
+        mine = sensors["MyWater #01133593"]
+        self.assertEqual((mine["vfirst"], mine["vlast"], mine["vdelta"], mine["changes"], mine["interval_s"]),
+                         (0.047, 0.051, 0.004, 2, 3600.0))
+        self.assertEqual(len(mine["series"]), 3)
+        neigh = sensors["Neighbour #aaaa1111"]
+        self.assertEqual((neigh["vfirst"], neigh["vlast"], neigh["vdelta"], neigh["changes"], neigh["interval_s"]),
+                         (0.268, 0.268, 0.0, 0, 8.0))
+        # Non-meter sensors omit hourly series so /api/addons/stats stays compact across 90 days.
+        for i in range(3):
+            st.record({"addon": "rtl_433", "kind": "sensor", "model": "Nexus-T", "device_id": 7, "category": "thermometer",
+                       "primary": "temperature_C", "readings": [{"key": "temperature_C", "label": "Temperature", "unit": "°C", "value": 20.0 + i}],
+                       "status": [], "fields": {}, "ts": t0 + i * 3600})
+        sensors2 = {s["device"]: s for s in st.snapshot(0, now=t0 + 10000)["addons"]["rtl_433"]["sensors"]}
+        self.assertEqual(sensors2["Nexus-T #7"]["series"], [])
+
 
 class ReviewFixesTest(unittest.TestCase):
     def test_program_path_and_arguments_need_this_computer_or_a_password(self) -> None:
@@ -1231,9 +1733,18 @@ class ReviewFixesTest(unittest.TestCase):
         self.assertFalse(may_change_command_line("", "10.0.0.7"))
         ctl = Controller()
         try:       # the generic config endpoint never takes a command line, whoever asks
-            ctl.patch_config({"addons": {"paths": {"rtl_433": "/bin/sh"}, "extra_args": {"rtl_433": "-c x"}, "listen_to_data": True}})
+            ctl.patch_config({"addons": {"paths": {"rtl_433": "/bin/sh"}, "extra_args": {"rtl_433": "-c x"},
+                                         "options": {"wmbusmeters": {"meters": []}}, "listen_to_data": True}})
             self.assertEqual((ctl.config.addons.paths.get("rtl_433"), ctl.config.addons.extra_args.get("rtl_433")), (None, None))
+            self.assertNotIn("wmbusmeters", ctl.config.addons.options)
             self.assertTrue(ctl.config.addons.listen_to_data)                         # the rest of the patch still applies
+            # /api/settings also masks stored wM-Bus AES keys.
+            from falconsdr.addons.manager import METER_KEY_MASK, mask_options
+            aes = "0123456789abcdef0123456789abcdef"
+            ctl.addons.configure("wmbusmeters", {"options": {"meters": [{"name": "W", "id": "01133593", "driver": "apator162", "key": aes}]}})
+            masked = mask_options("wmbusmeters", ctl.config.addons.options["wmbusmeters"])
+            self.assertEqual(masked["meters"][0]["key"], METER_KEY_MASK)
+            self.assertNotIn(aes, str(masked))
         finally:
             ctl.shutdown()
 
@@ -1573,3 +2084,86 @@ class TetraCodecExtractTest(unittest.TestCase):
             tetra_codec._extract(z, out)
             self.assertEqual([p.name for p in out.iterdir()], ["sdec_tet.c"])
             self.assertFalse((Path(d) / "evil.c").exists())
+
+
+class UniversalAddonsTest(unittest.TestCase):
+    """External add-ons (rtl_433, wmbusmeters, vdl2) work on every supported SDR via IQ stdin piping."""
+
+    def test_non_rtlsdr_drivers_route_all_external_addons_to_pipe_runners(self) -> None:
+        from unittest import mock
+        from falconsdr.addons.manager import AddonManager
+        from falconsdr.addons.rtl433_mux import Rtl433MuxRunner, Vdl2PipeRunner
+        from falconsdr.config import AppConfig
+
+        m = AddonManager(AppConfig())
+        m.configure("wmbusmeters", {"options": {"meters": [{"name": "W", "id": "2198715e", "driver": "auto", "key": "NOKEY"}]}})
+        for driver in ("hackrf_native", "airspy_native", "airspyhf_native", "hydrasdr_native",
+                       "bladerf_native", "plutosdr_native", "sdrplay_native", "rtl_tcp", "spyserver"):
+            dev = {"driver": driver, "device_args": "host=127.0.0.1,port=5555" if driver in ("rtl_tcp", "spyserver") else ""}
+            f_rtl, _ = m._runner_spec("rtl_433", "/bin/rtl_433", dev)
+            self.assertTrue(callable(f_rtl), driver)
+            self.assertIsInstance(f_rtl(lambda *_: None, lambda *_: None), Rtl433MuxRunner)
+
+            f_vdl, _ = m._runner_spec("vdl2", "/bin/dumpvdl2", dev)
+            self.assertTrue(callable(f_vdl), driver)
+            vdl = f_vdl(lambda *_: None, lambda *_: None)
+            self.assertIsInstance(vdl, Vdl2PipeRunner)
+            self.assertGreaterEqual(vdl._oversample, 10)
+            self.assertTrue(all(abs(f - vdl._center_hz) >= 25_000 for f in vdl._freqs_hz))
+
+            with mock.patch.object(m, "program", side_effect=lambda aid: f"/bin/{aid}"):
+                f_wmb, parse_wmb = m._runner_spec("wmbusmeters", "/bin/wmbusmeters", dev)
+                self.assertTrue(callable(f_wmb), driver)
+                r_wmb = f_wmb(lambda *_: None, lambda *_: None)
+                self.assertIsInstance(r_wmb, Rtl433MuxRunner)
+                self.assertEqual(r_wmb._freqs_mhz, [868.95])
+                self.assertIn("-R", r_wmb._child_flags)
+                self.assertIn("104", r_wmb._child_flags)
+                # Standalone wM-Bus parser ignores non-wmbusmeters JSON lines.
+                self.assertIsNone(parse_wmb('{"model":"Nexus-T","id":1,"temperature_C":20.5}'))
+
+    @unittest.skipIf(os.name == "nt", "uses a shebang stand-in script")
+    def test_vdl2_pipe_runner_resamples_and_pipes_s16le_iq(self) -> None:
+        import threading
+        import time
+        from unittest import mock
+        import numpy as np
+        from falconsdr.addons import rtl433_mux
+        from falconsdr.sdr_backend import SdrBackend
+
+        folder = tempfile.mkdtemp(dir=_HOME)
+        # Reads 1024 bytes of S16_LE IQ from stdin and prints the passed CLI flags as a line.
+        prog = _script(folder, "import sys\ndata = sys.stdin.buffer.read(1024)\nprint('GOT:' + str(len(data)) + ':' + ' '.join(sys.argv[1:]), flush=True)\n")
+
+        class _FakeBackend(SdrBackend):
+            def __init__(self):
+                self.sample_rate = 2_500_000.0     # Airspy R2 rate -> forces resampling to 105k * oversample
+                self.freq = 0.0
+                self.closed = False
+            def set_frequency(self, f: float) -> None:
+                self.freq = f
+            def set_gain(self, mode: str, db: float) -> None:
+                pass
+            def read(self, n: int) -> np.ndarray:
+                time.sleep(0.005)
+                return np.full(n, 0.25 - 0.25j, dtype=np.complex64)
+            def close(self) -> None:
+                self.closed = True
+
+        backend = _FakeBackend()
+        lines: list[str] = []
+        done = threading.Event()
+        with mock.patch.object(rtl433_mux, "open_real_backend", return_value=backend):
+            runner = rtl433_mux.Vdl2PipeRunner(
+                prog, {"driver": "airspy_native", "device_args": ""}, [136_725_000, 136_975_000],
+                on_line=lambda s: (lines.append(s), done.set()), on_exit=lambda _c: done.set(),
+            )
+            runner.start()
+            done.wait(timeout=5.0)
+            runner.stop()
+        self.assertTrue(backend.closed)
+        self.assertTrue(lines, runner.stderr_lines())
+        self.assertIn("GOT:1024:", lines[0])
+        self.assertIn("--iq-file - --sample-format S16_LE", lines[0])
+        self.assertIn(f"--centerfreq {runner._center_hz}", lines[0])
+        self.assertAlmostEqual(backend.freq, runner._center_hz, delta=1.0)
